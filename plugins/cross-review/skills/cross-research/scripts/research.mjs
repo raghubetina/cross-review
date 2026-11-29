@@ -14,9 +14,11 @@ import { spawn, spawnSync } from "node:child_process";
 
 import {
   CAPABILITIES,
+  configReport,
   detectHost,
   nearMiss,
   parseReviewerOutput,
+  readConfig,
   readOptionFile,
   resolveRepository,
   reviewerEnvironment,
@@ -76,7 +78,7 @@ const DRAIN_MS = 5_000;
 const DEFAULT_PRUNE_DAYS = 30;
 const MAX_RAW_LINES = 400;
 const START_COMMANDS = ["research", "brainstorm", "again"];
-const COMMANDS = [...START_COMMANDS, "status", "result", "check", "cancel", "list", "prune", "help"];
+const COMMANDS = [...START_COMMANDS, "status", "result", "check", "cancel", "list", "prune", "config", "help"];
 const OTHER_NAMES_FOR_AGY = ["antigravity", "gemini"];
 
 const THREAD_ID = /^T-[0-9a-f]{6}$/i;
@@ -109,12 +111,13 @@ const DISPOSITIONS = {
 function usage() {
   const backends = Object.values(BACKENDS);
   const efforts = backends.map((backend) => `${backend.name}: ${backend.effortLevels.join("|")} (default: ${backend.defaultEffort})`);
+  const speeds = backends.filter((backend) => backend.speeds).map((backend) => `${backend.name}: ${backend.speeds.join("|")}`);
   const restricted = backends.filter((backend) => backend.capabilities).map((backend) => `; ${backend.name}: ${backend.capabilities.join("|")} only`);
   const notes = backends.flatMap((backend) => (backend.usageNote ? [` ${backend.usageNote}`] : []));
   const script = "cross-research.mjs";
   return `Cross Research
 
-Researchers: ${Object.keys(BACKENDS).join(", ")}. Without --with, every researcher other than the agent running this takes part, except one that runs only when named.${notes.join("")}
+Researchers: ${Object.keys(BACKENDS).join(", ")}. Without --with, the researchers the nearest .cross-review.json lists take part, or else every researcher other than the agent running this, except one that runs only when named.${notes.join("")}
 
 Usage:
   ${script} research [-- question]
@@ -126,6 +129,7 @@ Usage:
   ${script} cancel [id]
   ${script} list
   ${script} prune [--older-than <days>]
+  ${script} config                    the agents .cross-review.json chooses here, and from which file
 
 An id is a job ID or a thread ID. Without one, the most recent job or thread is used.
 
@@ -141,6 +145,7 @@ Options:
   --no-share                   With again, keep the others' results from each researcher
   --model <name=model>         Model for one kind of researcher; a bare model when there is only one kind
   --effort <level>             For every seat, or <name=level> for one kind. ${efforts.join("; ")}
+  --speed <speed>              Like --effort, for a researcher with speeds: ${speeds.join("; ")}
   --capability <mode>          ${CAPABILITIES.join("|")} (default: ${DEFAULT_CAPABILITY}${restricted.join("")})
   --timeout-minutes <number>   Hard limit for each researcher (default: none)
   --wait                       Run a round in the foreground; block status/result until the round ends
@@ -201,6 +206,7 @@ export function parseArguments(argv) {
     share: null,
     models: {},
     efforts: {},
+    speeds: {},
     capability: null,
     timeoutMinutes: null,
     wait: false,
@@ -231,6 +237,7 @@ export function parseArguments(argv) {
     else if (argument === "--no-share") options.share = false;
     else if (argument === "--model") perResearcher(options.models, value(), argument);
     else if (argument === "--effort") perResearcher(options.efforts, value(), argument);
+    else if (argument === "--speed") perResearcher(options.speeds, value(), argument);
     else if (argument === "--capability") {
       options.capability = value();
       if (!CAPABILITIES.includes(options.capability)) throw new Error(`--capability must be one of ${CAPABILITIES.join(", ")}; got ${options.capability}.`);
@@ -263,8 +270,9 @@ export function parseArguments(argv) {
     const id = looksLikeId(rest[0]) ? rest[0] : null;
     return { command, id, text: [rest.slice(id ? 1 : 0).join(" "), tail].filter(Boolean).join(" "), options };
   }
-  if (rest.length > (["list", "prune", "help"].includes(command) ? 0 : 1) || tail) {
-    throw new Error(`${command} takes ${["list", "prune", "help"].includes(command) ? "no id" : "at most one id"} and no other text.`);
+  const bare = ["list", "prune", "config", "help"].includes(command);
+  if (rest.length > (bare ? 0 : 1) || tail) {
+    throw new Error(`${command} takes ${bare ? "no id" : "at most one id"} and no other text.`);
   }
   if (rest[0] !== undefined && !looksLikeId(rest[0])) throw new Error(`${rest[0]} is neither a job ID nor a thread ID.`);
   return { command, id: rest[0] ?? null, text: "", options };
@@ -369,6 +377,7 @@ function soundSettings(settings, backendName) {
   const lens = settings.lens;
   return (backend.capabilities ?? CAPABILITIES).includes(settings.capability)
     && backend.effortLevels.includes(settings.effort) && optionalSafe(settings.model)
+    && (settings.speed === null || settings.speed === undefined || Boolean(backend.speeds?.includes(settings.speed)))
     && (lens === null || lens === undefined || (typeof lens === "object" && text(lens.name) && text(lens.text)));
 }
 
@@ -603,6 +612,18 @@ function effortFor(options, backend, current = null) {
   return effort;
 }
 
+// A researcher with no speeds takes none, and runs at its own setting.
+function speedFor(options, backend, current = null) {
+  const named = options.speeds[backend.name];
+  const speed = named ?? (backend.speeds ? options.speeds.all : undefined) ?? current ?? null;
+  if (speed === null) return null;
+  if (!backend.speeds) throw new Error(`${backend.reviewerLabel} has no speed setting, so it takes no --speed.`);
+  if (!backend.speeds.includes(speed)) {
+    throw new Error(`${backend.reviewerLabel} has no speed ${speed}; its speeds are ${backend.speeds.join(", ")}.`);
+  }
+  return speed;
+}
+
 function capabilityFor(options, backend, current = null) {
   const capabilities = backend.capabilities ?? CAPABILITIES;
   const wanted = options.capability ?? current ?? DEFAULT_CAPABILITY;
@@ -614,7 +635,10 @@ function validateOverrides(options, seats) {
     if (!SAFE_VALUE.test(model)) throw new Error(`--model ${name === "all" ? model : `${name}=${model}`} is not a model name: it must start with a letter or digit and hold no spaces.`);
   }
   const kinds = new Set(seats.map((seat) => seat.backend));
-  for (const [option, values] of [["--model", options.models], ["--effort", options.efforts]]) {
+  if (options.speeds.all && !seats.some((seat) => BACKENDS[seat.backend].speeds)) {
+    throw new Error(`No researcher in this round has a speed setting, so --speed ${options.speeds.all} has nothing to set.`);
+  }
+  for (const [option, values] of [["--model", options.models], ["--effort", options.efforts], ["--speed", options.speeds]]) {
     for (const name of Object.keys(values)) {
       if (name !== "all" && !kinds.has(name)) throw new Error(`${option} ${name}=${values[name]} names a researcher that is not taking part in this round.`);
     }
@@ -624,7 +648,8 @@ function validateOverrides(options, seats) {
   }
 }
 
-function newSeat(name, options, taken) {
+// What the command line sets wins over a preset from .cross-review.json.
+function newSeat(name, options, taken, preset = null) {
   const backend = BACKENDS[name];
   let id = name;
   for (let count = 2; taken.has(id); count += 1) id = `${name}-${count}`;
@@ -633,8 +658,9 @@ function newSeat(name, options, taken) {
     id,
     backend: name,
     lens: null,
-    model: options.models[name] ?? options.models.all ?? null,
-    effort: effortFor(options, backend),
+    model: options.models[name] ?? options.models.all ?? preset?.model ?? null,
+    effort: effortFor(options, backend, preset?.effort ?? null),
+    speed: speedFor(options, backend, preset?.speed ?? null),
     capability: capabilityFor(options, backend),
     // The backends key some of their own state by this, such as the directory agy starts in.
     session_id: crypto.randomUUID(),
@@ -1011,6 +1037,7 @@ async function runSeat(root, job, thread, round, seat, { items, taken }) {
     session_id: seat.session_id,
     effort: state.effort,
     model: state.model,
+    speed: state.speed ?? null,
     capability: state.capability,
     resumed,
     backend_options: {}
@@ -1086,7 +1113,10 @@ async function runSeat(root, job, thread, round, seat, { items, taken }) {
     schema_errors: parsed.schemaErrors,
     raw: parsed.degraded ? parsed.rawResult : null,
     structured,
-    warning: invocation.lingering.trim() || null
+    warning: [
+      invocation.lingering.trim(),
+      parsed.notices.length ? `${backend.reviewerLabel} reported, and carried on: ${parsed.notices.join(" ")}` : ""
+    ].filter(Boolean).join(" ") || null
   };
   // The result file is what says a seat finished: the job's record of it
   // follows, and a worker that dies in between loses nothing.
@@ -1407,6 +1437,7 @@ async function prepareRound(parsed, repoRoot, root, env = process.env) {
     let thread;
     let seats;
     let mode;
+    let seatsFrom = null;
     if (parsed.command === "again") {
       thread = loadThread(root, chooseJob(root, parsed.id).thread_id);
       // A round whose worker died is settled under the same hold of the lock
@@ -1427,6 +1458,7 @@ async function prepareRound(parsed, repoRoot, root, env = process.env) {
       for (const seat of seats.filter((entry) => !selected.added.includes(entry))) {
         const backend = BACKENDS[seat.backend];
         seat.effort = effortFor(options, backend, seat.effort);
+        seat.speed = speedFor(options, backend, seat.speed ?? null);
         seat.capability = capabilityFor(options, backend, seat.capability);
         seat.model = options.models[seat.backend] ?? options.models.all ?? seat.model;
       }
@@ -1435,10 +1467,13 @@ async function prepareRound(parsed, repoRoot, root, env = process.env) {
       if (!text) throw new Error(`Give the ${parsed.command === "brainstorm" ? "problem" : "question"} after --.`);
       if (options.mode && options.mode !== parsed.command) throw new Error(`--mode applies to again; ${parsed.command} always starts a ${parsed.command} thread.`);
       mode = parsed.command;
-      const names = options.with ?? defaultPanel(env);
+      const listed = options.with ? null : readConfig(options.dir, BACKENDS, undefined, ["research"]).research;
+      const presets = listed?.entries.length ? listed.entries : null;
+      if (presets) seatsFrom = listed.file;
+      const names = options.with ?? (presets ? presets.map((entry) => entry.agent) : defaultPanel(env));
       validateResearcherNames(names);
       const taken = new Set();
-      seats = names.map((name) => newSeat(name, options, taken));
+      seats = names.map((name, index) => newSeat(name, options, taken, presets?.[index] ?? null));
       assignLenses(seats, options, mode, 0);
       thread = {
         version: STATE_VERSION,
@@ -1502,6 +1537,7 @@ async function prepareRound(parsed, repoRoot, root, env = process.env) {
         lens: seat.lens,
         model: seat.model,
         effort: seat.effort,
+        speed: seat.speed ?? null,
         capability: seat.capability,
         pid: null,
         pid_started: null,
@@ -1509,6 +1545,7 @@ async function prepareRound(parsed, repoRoot, root, env = process.env) {
         completed_at: null,
         error: null
       }])),
+      seats_from: seatsFrom,
       warnings: decisions.warnings,
       notices,
       error: null
@@ -1667,7 +1704,7 @@ function renderSeat(root, job, thread, seatId) {
   const backend = BACKENDS[seat.backend];
   const lines = [
     `== ${seatId}: ${seatSummary(job, seatId)} ==`,
-    `${backend.reviewerLabel}, effort ${state.effort}, ${state.capability}${state.cli_version ? `, ${backend.versionLabel} ${state.cli_version}` : ""}${state.model ? `, model ${state.model}` : ""}`
+    `${backend.reviewerLabel}${state.model && backend.effortInModel ? "" : `, effort ${state.effort}`}${state.speed ? `, speed ${state.speed}` : ""}, ${state.capability}${state.cli_version ? `, ${backend.versionLabel} ${state.cli_version}` : ""}${state.model ? `, model ${state.model}` : ""}`
   ];
   if (state.lens) lines.push(`Lens: ${state.lens.name}`);
   if (state.warning) lines.push(`Warning: ${state.warning}`);
@@ -1762,6 +1799,7 @@ function renderJob(root, job, full = false) {
     `Repository: ${job.repo_root}`,
     `${thread.mode === "brainstorm" ? "Problem" : "Question"}: ${clip(thread.question, 400)}`
   ];
+  if (job.seats_from) lines.push(`Seats from: ${job.seats_from}`);
   if (job.round > 1 && round.text) lines.push(`This round: ${clip(round.text, 400)}`);
   if (round.shared) lines.push(`Shared: each seat saw ${job.mode === "brainstorm" ? "the pool of ideas so far" : "the other seats' last claims"}.`);
   if (round.decisions.length) {
@@ -1941,6 +1979,7 @@ export async function main(backends, scriptPath, argv = process.argv.slice(2)) {
   const parsed = parseArguments(argv);
   const write = (text) => process.stdout.write(`${text}\n`);
   if (parsed.command === "help") return write(usage());
+  if (parsed.command === "config") return write(configReport(parsed.options.dir, BACKENDS));
   const repoRoot = resolveRepository(parsed.options.dir);
   REPO_ROOT = repoRoot;
   // Only a round creates the state directory and the exclude entry, so a

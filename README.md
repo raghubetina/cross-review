@@ -39,11 +39,36 @@ Inside a Codex sandbox with no network, the runtime refuses to start a review an
 
 ## Use
 
-The reviewer comes first on the command line. If you name none, the runtime uses the only reviewer other than the agent it runs inside, leaving out `agy`, which runs only when named; on `agy`, which has two, it asks you to choose. A review by the agent it runs inside is refused, since that agent's own review command does the job, unless you pass `--allow-self`. A reviewer cannot start another review; the one way around that is a Codex reviewer whose `shell_environment_policy.include_only` leaves out the runtime's `CROSS_REVIEW_DEPTH` marker.
+The reviewer comes first on the command line. If you name none, a review runs every reviewer your nearest `.cross-review.json` lists (see [Choosing agents](#choosing-agents)), and without one the runtime uses the only reviewer other than the agent it runs inside, leaving out `agy`, which runs only when named; on `agy`, which has two, it asks you to choose. A review by the agent it runs inside is refused, since that agent's own review command does the job, unless you pass `--allow-self`. A reviewer cannot start another review; the one way around that is a Codex reviewer whose `shell_environment_policy.include_only` leaves out the runtime's `CROSS_REVIEW_DEPTH` marker.
 
 Reviews run as detached background jobs because a max-effort review often outlasts a host's per-call time limit; `result --wait` blocks for up to `--wait-minutes` (default 5) and can be called again. Every result prints a plugin session ID and the reviewer's conversation ID, which `codex resume <thread-id>`, `claude --resume <session-id>`, or `agy --conversation <conversation-id>` opens interactively. Artifacts live in the reviewed repository's ignored `tmp/codex_reviews/`, `tmp/claude_reviews/`, and `tmp/agy_reviews/` directories, and each reviewer keeps its own sessions and ledger.
 
 Details: [SKILL.md](plugins/cross-review/skills/cross-review/SKILL.md) and [interface.md](plugins/cross-review/skills/cross-review/references/interface.md).
+
+## Choosing agents
+
+So that you need not name your reviewers and researchers on every request, list them in a `.cross-review.json`:
+
+```json
+{
+  "review": [
+    { "agent": "codex", "model": "gpt-6.2-astra", "effort": "xhigh", "speed": "ultrafast" },
+    { "agent": "codex", "model": "gpt-6.2-sol", "effort": "max", "speed": "regular" },
+    { "agent": "claude", "model": "claude-fable-5-2", "effort": "xhigh" },
+    { "agent": "agy", "model": "gemini-4-neon-xhigh" }
+  ],
+  "research": [
+    { "agent": "codex", "model": "gpt-6.2-sol", "effort": "max" },
+    { "agent": "agy", "model": "gemini-4-neon-xhigh" }
+  ]
+}
+```
+
+The runtime looks for the file the way an agent looks for `AGENTS.md`: in the current directory, then every directory above it, then your home directory. For each list the nearest file wins, so `~/.cross-review.json` can hold your default while a repository's file overrides its reviews and keeps your research default, and an empty list turns a default off. Ask your agent in plain words, such as "from now on, review this repository with Astra and Neon", and it writes the file and runs `config`, which shows what applies and where it came from.
+
+A review that names no reviewer then starts every listed reviewer at once, each as its own background job. Each model keeps its own sessions, so Codex at Astra and Codex at Sol hold separate threads that remember their own findings. Research without `--with` seats the listed researchers. Naming a reviewer, or researchers with `--with`, still overrides the file for that request. `speed` picks Codex's service tier: `regular`, `fast`, or `ultrafast`.
+
+Whether to commit the file is up to each person. Committed, everyone who clones the repository uses it; to keep yours to yourself in every repository, add `.cross-review.json` to your global gitignore. The file cannot set a capability, so a repository's file cannot widen what a reviewer may do, and `agy` still needs your opt-in. Every run names the file that chose its agents.
 
 ## Antigravity and Google's terms
 
@@ -176,7 +201,7 @@ The plugin carries a second skill, `cross-research`, for questions that no diff 
 | Codex | Claude Code | ask naturally, or `$cross-research research -- <question>` |
 | Antigravity CLI (`agy`) | Codex, Claude Code | ask naturally |
 
-Name the researchers with `--with codex,claude,agy`. A name may repeat for more seats of one kind, and `agy` takes part only when named, after the same opt-in as for reviews.
+Name the researchers with `--with codex,claude,agy`, or list them with their models, efforts, and speeds under `research` in a `.cross-review.json` (see [Choosing agents](#choosing-agents)). A name may repeat for more seats of one kind, and `agy` takes part only when named, after the same opt-in as for reviews.
 
 ```text
 research -- <question>          every seat researches the question

@@ -33,5 +33,8 @@
   },
   "0.12.0": {
     "cross-review": "36ad213cdd571ce1d3e50388726a07e5c5ce01a615fa5a394c4ea318db01b643"
+  },
+  "0.13.0": {
+    "cross-review": "caecaa5ed015bfef5cb3c6ab8f45ab9e199bf5b7e49e540903e856ac9574deea"
   }
 }

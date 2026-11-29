@@ -91,6 +91,7 @@ export default {
   // `agy` passes --effort max through its help text but exits 1 on it, and the
   // model names carry the level anyway.
   effortLevels: EFFORT_LEVELS,
+  effortInModel: true,
   // In tests on AI Pro, a review of up to 256 KB at medium took a little over 1% of
   // Gemini 4 Argon's weekly allowance.
   defaultEffort: "medium",

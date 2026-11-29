@@ -26,6 +26,11 @@ import {
 
 // The suite may itself run inside one of the agents it tests as a host.
 for (const name of [...HOST_ENVIRONMENT, "CROSS_REVIEW_DEPTH"]) delete process.env[name];
+// A review that names no reviewer reads .cross-review.json from the home
+// directory last, so the person running the suite must not choose its reviewers.
+const ISOLATED_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "cross-review-home-"));
+process.env.HOME = ISOLATED_HOME;
+test.after(() => fs.rmSync(ISOLATED_HOME, { recursive: true, force: true }));
 
 const TEST_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const ENTRY_SCRIPT = path.resolve(TEST_ROOT, "../plugins/cross-review/skills/cross-review/scripts/cross-review.mjs");
@@ -3431,6 +3436,97 @@ function defineSuite(B) {
     assert.doesNotMatch(result.stdout, /Warning: The checkout changed/);
     const { input } = calls(logPath).at(-1);
     for (const candidate of BACKENDS) assert.match(input, new RegExp(`Do not review [^.]*${candidate.artifactDir}`));
+  });
+
+  test(`[${B.name}] each model keeps its own sessions, and again continues the one its model names`, () => {
+    const repo = changedRepo();
+    const first = runReview(repo, ["working", "--model", "model-one"]);
+    assert.match(first.result.stdout, /^Model: model-one,?/m);
+    const second = runReview(repo, ["working", "--model", "model-two"]);
+    const [one, two] = calls(first.logPath);
+    assert.ok(!B.isResume(two.args), "a second model joined the first one's conversation");
+    const lanes = path.join(repo, ...B.artifactSegments, "models");
+    assert.deepEqual(fs.readdirSync(lanes).sort(), ["model-one", "model-two"]);
+
+    const resumed = runReview(repo, ["again", "--model", "model-one", "--", "look again"]);
+    const third = calls(resumed.logPath).at(-1);
+    assert.ok(B.isResume(third.args));
+    assert.equal(third.conversationId, one.conversationId);
+    assert.equal(third.model, "model-one");
+
+    // Without --model, again looks for a session at the default model, and says where the others are.
+    const unnamed = command(process.execPath, [...ENTRY, "--dir", repo, "again"], { cwd: repo, env: reviewEnv(fakeLogPath(repo)), allowFailure: true });
+    assert.notEqual(unnamed.status, 0);
+    assert.match(unnamed.stderr, /has one for model-one and model-two, which goes on with the --model that started it on this branch\./);
+
+    // A job ID finds its model's directory without the model being named.
+    const id = second.result.stdout.match(B.jobIdPattern)[1];
+    const status = command(process.execPath, [...ENTRY, "--dir", repo, "status", id], { cwd: repo, env: reviewEnv(fakeLogPath(repo)) });
+    assert.match(status.stdout, /^Model: model-two/m);
+    assert.equal(calls(first.logPath).length, 3);
+    assert.equal(two.conversationId === one.conversationId, false);
+  });
+
+  test(`[${B.name}] a session an earlier version started with --model goes on without --model`, () => {
+    const repo = changedRepo();
+    const first = runReview(repo, ["working"]);
+    assert.match(first.result.stdout, new RegExp(`^Model: ${B.label} default`, "m"));
+    // As an earlier version recorded a model named on the command line.
+    const [entry] = sessions(repo);
+    fs.writeFileSync(path.join(entry.directory, "session.json"), `${JSON.stringify({ ...entry.session, explicit_model: "model-legacy" }, null, 2)}\n`, "utf8");
+    const named = command(process.execPath, [...ENTRY, "--dir", repo, "again", "--model", "model-legacy"], { cwd: repo, env: reviewEnv(fakeLogPath(repo)), allowFailure: true });
+    assert.notEqual(named.status, 0);
+    assert.match(named.stderr, /has one that an earlier version started with --model model-legacy, which goes on without --model on this branch\./);
+    const resumed = runReview(repo, ["again"]);
+    const [before, after] = calls(resumed.logPath);
+    assert.ok(B.isResume(after.args));
+    assert.equal(after.conversationId, before.conversationId);
+    assert.equal(after.model, "model-legacy");
+  });
+
+  test(`[${B.name}] prune and reset reach the models' directories`, () => {
+    const repo = changedRepo();
+    runReview(repo, ["working"]);
+    runReview(repo, ["working", "--model", "model-one"]);
+    const env = reviewEnv(fakeLogPath(repo));
+    const reset = command(process.execPath, [...ENTRY, "--dir", repo, "reset", "--model", "model-one"], { cwd: repo, env });
+    assert.match(reset.stdout, /Reset active .* review session for main\. Existing artifacts were preserved at .*models\/model-one\//);
+    assert.equal(sessions(repo)[0].session.active, true);
+    // With --model, prune covers that model alone.
+    const scoped = command(process.execPath, [...ENTRY, "--dir", repo, "prune", "--model", "model-one", "--older-than", "0"], { cwd: repo, env });
+    assert.match(scoped.stdout.trim(), new RegExp(`^Removed 1 finished job and 1 inactive session .* from ${B.artifactDir}/models/model-one/\\.[^\\n]*$`));
+    const pruned = command(process.execPath, [...ENTRY, "--dir", repo, "prune", "--older-than", "0"], { cwd: repo, env });
+    const reports = pruned.stdout.trim().split("\n");
+    assert.equal(reports.length, 2);
+    assert.match(reports[0], new RegExp(`Removed 1 finished job and 0 inactive sessions .* from ${B.artifactDir}/\\.`));
+    assert.match(reports[1], new RegExp(`Removed 0 finished jobs and 0 inactive sessions .* from ${B.artifactDir}/models/model-one/\\.`));
+  });
+
+  test(`[${B.name}] --speed is a setting only a reviewer with speeds takes`, () => {
+    if (!B.module.speeds) {
+      assert.throws(() => parseArguments(["--speed", "fast"], B.module), new RegExp(`${B.label} has no speed setting`));
+      return;
+    }
+    assert.equal(parseArguments([], B.module).options.speed, null);
+    assert.throws(() => parseArguments(["--speed", "warp"], B.module), /Unsupported speed "warp"\. Use regular, fast, ultrafast/);
+    const repo = changedRepo();
+    const tiers = {};
+    for (const speed of [null, "regular", "fast", "ultrafast"]) {
+      const { logPath } = runReview(repo, ["new", "working", ...(speed ? ["--speed", speed] : [])]);
+      tiers[speed] = calls(logPath).at(-1).args.filter((argument) => argument.startsWith("service_tier="));
+    }
+    assert.deepEqual(tiers, { null: [], regular: ['service_tier="default"'], fast: ['service_tier="priority"'], ultrafast: ['service_tier="ultrafast"'] });
+
+    // A model without the tier runs without it, and the result says so.
+    const { result } = runReview(repo, ["new", "working", "--speed", "ultrafast"], { [`${PREFIX}_TIERS`]: "default,priority" });
+    assert.match(result.stdout, /^Warning: Codex reported, and carried on: Configured service tier `ultrafast` is not advertised as supported for model `codex-default` and will be omitted from requests\.$/m);
+    assert.match(fs.readFileSync(result.stdout.match(/^Artifact: (.+)$/m)[1], "utf8"), /## Warning\n\n.*service tier `ultrafast`/);
+  });
+
+  test(`[${B.name}] a model name cannot lead outside the reviewer's directory`, () => {
+    for (const model of ["../elsewhere", "has space", "-dash", ""]) {
+      assert.throws(() => parseArguments(["--model", model], B.module), /is not a model name|requires a value/);
+    }
   });
 }
 

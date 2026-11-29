@@ -175,12 +175,15 @@ test("[agy] Git's configuration is read as the reviewed repository sees it", () 
 test("[agy] the model carries the effort, a named model wins, and a resume names it again", () => {
   const repo = changedRepo();
   assert.equal(review(repo, ["working", "--effort", "high"]).status, 0);
+  assert.equal(review(repo, ["working", "--model", "gemini-3.8-flash-low"]).status, 0);
   assert.equal(review(repo, ["again", "--model", "gemini-3.8-flash-low"]).status, 0);
-  const [first, second] = calls(logPath(repo));
+  const [first, second, third] = calls(logPath(repo));
   assert.equal(first.model, "gemini-4-argon-high");
   assert.ok(!first.args.includes("--effort"));
   assert.equal(second.model, "gemini-3.8-flash-low");
-  assert.equal(second.args[second.args.indexOf("--conversation") + 1], first.conversationId);
+  assert.ok(!second.args.includes("--conversation"));
+  assert.equal(third.model, "gemini-3.8-flash-low");
+  assert.equal(third.args[third.args.indexOf("--conversation") + 1], second.conversationId);
 });
 
 test("[agy] the artifact names the model that ran and its token usage", () => {

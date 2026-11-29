@@ -1,6 +1,9 @@
 // Codex backend: Claude Code asks Codex to review through `codex exec`.
 
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+// Codex's service tiers, by the names its model list shows them under: Fast is
+// the tier it calls priority. A model without a tier refuses it when it runs.
+const SPEEDS = { regular: "default", fast: "priority", ultrafast: "ultrafast" };
 const SANDBOX_MODE = { full: "danger-full-access", workspace: "workspace-write", "read-only": "read-only" };
 const FULL_PROMPT = {
   tools: "Use shell commands, git, and any MCP tools available to you when you need surrounding code, repository-wide inspection, or to verify a finding by running it.",
@@ -42,6 +45,7 @@ export default {
   installHint: "Install it with npm install -g @openai/codex, run codex login, and retry.",
   effortLevels: EFFORT_LEVELS,
   defaultEffort: "max",
+  speeds: Object.keys(SPEEDS),
   conversationStrategy: "assigned",
   conversationLabel: "Codex thread ID",
   resumeHint: (id) => `codex resume ${id}`,
@@ -74,6 +78,8 @@ export default {
     // directory, and protects .git; only network access needs enabling.
     if (capability === "workspace") shared.push("-c", "sandbox_workspace_write.network_access=true");
     if (job.model) shared.push("-m", job.model);
+    if (job.speed && !Object.hasOwn(SPEEDS, job.speed)) throw new Error(`Codex has no speed ${job.speed}; use ${Object.keys(SPEEDS).join(", ")}.`);
+    if (job.speed) shared.push("-c", `service_tier=${JSON.stringify(SPEEDS[job.speed])}`);
     if (job.resumed) return ["exec", "resume", session.conversation_id, "-", ...shared];
     return ["exec", "-", ...shared];
   },
@@ -115,7 +121,13 @@ export default {
       .filter((event) => event?.type === "turn.completed" && event.usage && typeof event.usage === "object")
       .map((event) => event.usage)
       .at(-1) ?? null;
-    return { candidate, rawResult, conversationId, usage };
+    // Errors Codex carried on past, such as a service tier the model lacks,
+    // which it leaves out of its requests.
+    const notices = events
+      .filter((event) => event?.type === "item.completed" && event.item?.type === "error" && typeof event.item.message === "string")
+      .map((event) => event.item.message.trim())
+      .filter(Boolean);
+    return { candidate, rawResult, conversationId, usage, notices };
   },
 
   artifactLines({ parsedOutput }) {

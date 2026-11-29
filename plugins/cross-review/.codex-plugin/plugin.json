@@ -1,6 +1,6 @@
 {
   "name": "cross-review",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Ask other coding agents, Codex, Claude, or Antigravity, to review an exact Git scope in a persistent conversation per branch, or to research a question side by side with every quote checked against its source.",
   "author": {
     "name": "Raghu Betina",

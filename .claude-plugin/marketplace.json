@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Ask other coding agents to review an exact Git scope, or to research a question side by side with every quote checked.",
-    "version": "0.12.0"
+    "version": "0.13.0"
   },
   "renames": {
     "codex-review": "cross-review"

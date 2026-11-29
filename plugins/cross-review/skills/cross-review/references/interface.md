@@ -6,8 +6,9 @@ The reviewer comes first on the command line and is `codex`, `claude`, or `agy`.
 artifacts, under `tmp/codex_reviews`, `tmp/claude_reviews`, and `tmp/agy_reviews`, so asking one never affects another's
 thread.
 
-If the first argument is not a reviewer, the runtime uses the only reviewer other than the agent it runs inside, and
-otherwise fails and asks you to name one. It recognizes that agent from the environment, and if it cannot tell, it
+If the first argument is not a reviewer, a review runs every reviewer that the nearest `.cross-review.json` lists, as
+described in [Choosing reviewers in a file](#choosing-reviewers-in-a-file). Without one, the runtime uses the only
+reviewer other than the agent it runs inside, and otherwise fails and asks you to name one. It recognizes that agent from the environment, and if it cannot tell, it
 treats every reviewer as available. `agy` is never the default: it runs only when named, and only after the user opts
 in by setting `CROSS_REVIEW_AGY_AUTH=login`, because Google's FAQ and terms conflict on using a consumer login this way.
 Until then the runtime refuses and says so; the choice is the user's, so do not set it for them.
@@ -140,7 +141,8 @@ never change a finding's disposition.
 --rubric-file <path>         replace the finding and severity rules for this round; see Audits
 --checklist-file <path>      require one verdict per item listed in this file; see Audits
 --resume-session <id>        resume this repository's prior active session
---model <model>              explicitly select and persist a model for this session
+--model <model>              select a model; each model keeps its own sessions, see Models
+--speed <speed>              codex only: regular, fast, or ultrafast; see Models
 --effort <level>             codex: minimal, low, medium, high, xhigh, max, or ultra; claude: low, medium, high,
                              xhigh, or max; default max. agy: low, medium, or high; default medium, and ignored
                              when --model names a model, since its model names carry the level
@@ -154,6 +156,77 @@ never change a finding's disposition.
 --max-budget-usd <amount>    claude only: pass an API billing cap to Claude Code
 --older-than <days>          with prune: remove what was last active this long ago; default 30
 ```
+
+## Models
+
+Each model named with `--model` keeps its own sessions and jobs, in a directory of its own under `models/` inside the
+reviewer's artifact directory, so two models of one reviewer never share a conversation: Codex at `gpt-6.2-astra` and
+Codex at `gpt-6.2-sol` are two reviewers, each with its own thread and ledger. A review without `--model` keeps the reviewer's
+own directory and its default model. So `again`, `reset`, and `status` or `result` without a job ID act on the model
+that `--model` names, or on the default model without it; repeat a reviewer's `--model` on every call for it. `again`
+for a model with no active session names the models that have one. A job ID or a `--resume-session` ID finds its own
+model, and `prune` covers every model, or only the one `--model` names. A session that an earlier version started with
+`--model` stays in the reviewer's own directory and goes on without `--model`, at the model it started with, until it
+ends.
+
+A model is a plain name, such as `gpt-6.2-astra` or `claude-fable-5-2`: it must start with a letter or digit and hold
+no spaces. Its directory is the name itself when that is lowercase letters, digits, dots, and dashes, and otherwise a
+lowercase form of it with a hash of the exact name, so names that differ only in case or punctuation stay apart.
+Changing the model starts a new conversation; changing `--effort` or `--speed` does not.
+
+`--speed` picks Codex's service tier for the round: `regular` is Codex's default tier, `fast` the one its model list
+calls Fast (`priority`), quicker for more of your usage, and `ultrafast` its Ultrafast tier. Without it,
+Codex uses its own `service_tier` setting. Codex runs a model that lacks the tier without it, and the result's
+`Warning:` line names what it left out. Claude and `agy` take no `--speed`.
+
+## Choosing reviewers in a file
+
+A `.cross-review.json` names the agents that a request naming none of its own uses, so the user need not repeat them:
+
+```json
+{
+  "review": [
+    { "agent": "codex", "model": "gpt-6.2-astra", "effort": "xhigh", "speed": "ultrafast" },
+    { "agent": "codex", "model": "gpt-6.2-sol", "effort": "max", "speed": "regular" },
+    { "agent": "claude", "model": "claude-fable-5-2", "effort": "xhigh" },
+    { "agent": "agy", "model": "gemini-4-neon-xhigh" }
+  ],
+  "research": [
+    { "agent": "codex", "model": "gpt-6.2-sol", "effort": "max" },
+    { "agent": "agy", "model": "gemini-4-neon-xhigh" }
+  ]
+}
+```
+
+- Each entry holds `agent` (`codex`, `claude`, or `agy`) and optionally `model`, `effort`, and `speed`, checked as
+  their command-line options are. An `agy` model carries its effort in its name, as `agy models` lists them. `research`
+  is read by cross-research.
+- The runtime looks in the directory it starts from (the current directory, or `--dir`) and every directory above it,
+  then the home directory. For each list, the nearest file that sets it wins, so `~/.cross-review.json` holds a default
+  and a repository's file overrides one list while the other still comes from `~`. An empty list counts as set: it
+  turns the default above it off.
+- A review that names no reviewer runs each listed one as if named, with that entry's options, as a background job of
+  its own, and prints every job ID; one that cannot start, such as `agy` before the opt-in, prints its error, and the
+  rest still start. Listing the agent the runtime runs inside counts as `--allow-self`. Review entries need distinct
+  models, since each model keeps one conversation. `--model`, `--effort`, `--speed`, `--allow-self`,
+  `--resume-session`, and `--wait` apply to one reviewer, so such a line refuses them; other options, focus, and scope
+  reach every reviewer. `again`, `new`, and `reset` without a reviewer also run for each listed one.
+- Decisions after `--` go to the reviewer whose active session on the branch holds each finding, and the rest of the
+  focus goes to every reviewer, so one `again -- "reject F-1a2b3c: intentional"` reaches only the reviewer that
+  reported F-1a2b3c, and a decision naming findings from two reviewers is split between them. Nothing starts when a
+  decision names a finding that no listed reviewer holds, or that two hold under the same id, so name the reviewer for
+  that one; when decisions, or any other focus with them, come before `--`; when `new` carries decisions, since a new
+  session has no findings; or when the decisions cannot be divided as written.
+- A file that cannot be read, holds an unknown key, or names an unknown agent, effort, or speed fails with its path
+  and the entry. A review or research round checks only the list it uses, and `config` checks both.
+- The file never sets a capability, so a repository's file cannot widen what a reviewer may do.
+- Whether to commit the file is each person's choice: committed, everyone who clones the repository uses it; ignored,
+  for example through a global gitignore, it stays yours. An untracked file that Git does not ignore is part of what a
+  `working` review sees. A worktree outside the repository's directory, such as Codex's, finds the repository's file
+  only when it is committed, and otherwise uses the one in `~`.
+
+`cross-review.mjs config` prints each list, the file it came from, whether Git tracks or ignores that file, and where
+it searched.
 
 ## Reviewer capabilities
 
@@ -247,6 +320,7 @@ cross-review.mjs <reviewer> result [job-id] [--wait] [--dir <path>]
 cross-review.mjs <reviewer> cite [job-id] [--dir <path>]
 cross-review.mjs <reviewer> cancel [job-id] [--dir <path>]
 cross-review.mjs <reviewer> prune [--older-than <days>] [--dir <path>]
+cross-review.mjs config [--dir <path>]
 ```
 
 `prune` removes the named reviewer's finished jobs and inactive sessions last active more than 30 days ago, or
@@ -256,7 +330,9 @@ anything reached through a link. Job controls and `prune` create nothing in a re
 that has never had a review. A mistyped command or reviewer name fails instead of becoming focus text, and `--help`
 anywhere before `--` prints the usage.
 
-Job controls look only at the named reviewer's jobs. When no job ID is supplied, operate on the latest applicable job.
+Job controls look only at the named reviewer's jobs, at the model `--model` names. When no job ID is supplied, operate
+on the latest applicable job. Given a job ID, `status`, `result`, `cite`, and `cancel` need no reviewer or model named:
+the ID finds both.
 With `--wait`, `status` and `result` poll the job until it reaches a terminal status or `--wait-minutes` elapses, then
 print it; a still-running job says so, and another `--wait` call keeps waiting. Every job control first settles a job
 whose worker has died, as the next review would, and stops the reviewer's process group. `cancel` returns once the
@@ -296,3 +372,7 @@ Put the reviewer first and add `--background` to each review:
 - “Start over” → `new`
 - “Forget that review thread” → `reset`
 - “Is the review done?” → `status`, or `result --wait` to block for the result
+- “Review with my usual reviewers” → no reviewer, so `.cross-review.json` chooses
+- “From now on, review this repository with Astra and Neon” → write the `review` list in the repository's
+  `.cross-review.json`, then run `config`
+- “Re-review with Sol only” → `codex --model gpt-6.2-sol again`, with the entry's effort and speed

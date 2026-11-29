@@ -42,12 +42,20 @@ CLI would read as an option. Any other record is treated as absent.
 ## Researchers
 
 Without `--with`, the researchers that the `research` list of the nearest `.cross-review.json` names take part, each
-with its entry's model, effort, and speed, and the job prints `Seats from:` with that file. The file, how the runtime
-finds it, and its format are described in cross-review's interface reference, under Choosing reviewers in a file;
-research entries may repeat an agent or a model, since every entry is a seat. Without such a list, every researcher
-other than the agent the runtime runs inside takes part, because that agent does its own research in its own
-conversation. `agy` is left out unless named, and runs only after the user opts in by
+with its entry's model, effort, and speed, and the job prints `Seats from:` with that file. When no file sets
+`research`, the `review` list serves instead, so one list can choose both, and `Seats from:` says so. The file, how
+the runtime finds it, and its format are described in cross-review's interface reference, under Choosing reviewers in
+a file; research entries may repeat an agent or a model, since every entry is a seat. Without either list, or with an
+empty `research` list, every researcher other than the agent the runtime runs inside takes part, because that agent
+does its own research in its own conversation. `agy` is left out unless named, and runs only after the user opts in by
 setting `CROSS_REVIEW_AGY_AUTH=login`; until then the runtime refuses and says so, and the choice is the user's.
+
+For the same reason, a list from the file skips an entry that would run the model the host names with `--host-model`,
+and the job prints a `Skipped` line for it. An entry would run the model that `--model` gives its kind, or else its
+own, so an override can move a seat onto the host's model or off it; a bare `--model` with more than one listed kind
+is refused before anything is skipped. Models are compared as cross-review compares them. A round whose every listed entry is skipped starts nothing, and so does an override for a kind whose seats were
+all skipped; name researchers with `--with` to seat one anyway. Any command accepts `--host-model`, and only a list
+from the file uses it.
 
 `--with codex,claude` names the seats. A name may repeat, as in `--with codex,codex`, for more seats of one kind,
 which become `codex` and `codex-2`. Naming the agent the runtime runs inside is allowed and gives it a fresh

@@ -153,6 +153,8 @@ never change a finding's disposition.
 --wait-minutes <number>      longest a status or result --wait call blocks; default 5
 --timeout-minutes <number>   hard timeout for the reviewer process; default none
 --allow-self                 let the agent the runtime runs inside review too; see Reviewers
+--host-model <model>         the model of the agent running this, which a list from the file then skips; see
+                             Choosing reviewers in a file
 --max-budget-usd <amount>    claude only: pass an API billing cap to Claude Code
 --older-than <days>          with prune: remove what was last active this long ago; default 30
 ```
@@ -200,7 +202,8 @@ A `.cross-review.json` names the agents that a request naming none of its own us
 
 - Each entry holds `agent` (`codex`, `claude`, or `agy`) and optionally `model`, `effort`, and `speed`, checked as
   their command-line options are. An `agy` model carries its effort in its name, as `agy models` lists them. `research`
-  is read by cross-research.
+  is read by cross-research, which uses `review` when no file sets `research`, so one list can serve both; an empty
+  `research` list keeps research to its default researchers.
 - The runtime looks in the directory it starts from (the current directory, or `--dir`) and every directory above it,
   then the home directory. For each list, the nearest file that sets it wins, so `~/.cross-review.json` holds a default
   and a repository's file overrides one list while the other still comes from `~`. An empty list counts as set: it
@@ -217,6 +220,18 @@ A `.cross-review.json` names the agents that a request naming none of its own us
   decision names a finding that no listed reviewer holds, or that two hold under the same id, so name the reviewer for
   that one; when decisions, or any other focus with them, come before `--`; when `new` carries decisions, since a new
   session has no findings; or when the decisions cannot be divided as written.
+- The agent running the runtime passes its own model with `--host-model`, and a list from the file then skips an entry
+  on that model, since that agent's view is already in the conversation. The review prints the skipped entry with
+  `Skipped`. Models are compared without case and without a bracketed suffix such as `[1m]`, and a name that `agy`
+  gives, in an entry or as the host's own, without the effort it ends in: `gemini-4-neon-high` matches
+  `gemini-4-neon-xhigh`, and an `agy` host on `claude-opus-5-5-high` matches a `claude` entry on `claude-opus-5-5`.
+  Identical names always match. The runtime tells which agent is the host from the environment, as for
+  `--allow-self`, and when it cannot tell, it reads the host's name by the entry's rules. An alias such as `opus`
+  matches no full ID, so list full IDs, and an entry without a model is never skipped. Nothing starts when every entry
+  is skipped, or when a decision names a finding that a skipped reviewer holds; name that reviewer, with
+  `--allow-self` if it is the host's own agent. `reset` still resets every listed reviewer. Any line accepts
+  `--host-model`, and where no list applies it does nothing. A host that does not know its exact model ID leaves it
+  out, and then nothing is skipped.
 - A file that cannot be read, holds an unknown key, or names an unknown agent, effort, or speed fails with its path
   and the entry. A review or research round checks only the list it uses, and `config` checks both.
 - The file never sets a capability, so a repository's file cannot widen what a reviewer may do.

@@ -66,7 +66,7 @@ So that you need not name your reviewers and researchers on every request, list 
 
 The runtime looks for the file the way an agent looks for `AGENTS.md`: in the current directory, then every directory above it, then your home directory. For each list the nearest file wins, so `~/.cross-review.json` can hold your default while a repository's file overrides its reviews and keeps your research default, and an empty list turns a default off. Ask your agent in plain words, such as "from now on, review this repository with Astra and Neon", and it writes the file and runs `config`, which shows what applies and where it came from.
 
-A review that names no reviewer then starts every listed reviewer at once, each as its own background job. Each model keeps its own sessions, so Codex at Astra and Codex at Sol hold separate threads that remember their own findings. Research without `--with` seats the listed researchers. Naming a reviewer, or researchers with `--with`, still overrides the file for that request. `speed` picks Codex's service tier: `regular`, `fast`, or `ultrafast`.
+A review that names no reviewer then starts every listed reviewer at once, each as its own background job. Each model keeps its own sessions, so Codex at Astra and Codex at Sol hold separate threads that remember their own findings. Research without `--with` seats the listed researchers, or the listed reviewers when no file sets `research`, so a single list can serve both. The agent running the plugin passes its own model with `--host-model`, and a list then skips the entry on that model, since that agent already brings its view: from Claude Code running Fable 5.2, the list above runs without its Fable entry. Naming a reviewer, or researchers with `--with`, still overrides the file for that request. `speed` picks Codex's service tier: `regular`, `fast`, or `ultrafast`.
 
 Whether to commit the file is up to each person. Committed, everyone who clones the repository uses it; to keep yours to yourself in every repository, add `.cross-review.json` to your global gitignore. The file cannot set a capability, so a repository's file cannot widen what a reviewer may do, and `agy` still needs your opt-in. Every run names the file that chose its agents.
 
@@ -201,7 +201,7 @@ The plugin carries a second skill, `cross-research`, for questions that no diff 
 | Codex | Claude Code | ask naturally, or `$cross-research research -- <question>` |
 | Antigravity CLI (`agy`) | Codex, Claude Code | ask naturally |
 
-Name the researchers with `--with codex,claude,agy`, or list them with their models, efforts, and speeds under `research` in a `.cross-review.json` (see [Choosing agents](#choosing-agents)). A name may repeat for more seats of one kind, and `agy` takes part only when named, after the same opt-in as for reviews.
+Name the researchers with `--with codex,claude,agy`, or list them with their models, efforts, and speeds under `research` in a `.cross-review.json`, which otherwise seats its `review` list (see [Choosing agents](#choosing-agents)). A name may repeat for more seats of one kind, and `agy` takes part only when named, after the same opt-in as for reviews.
 
 ```text
 research -- <question>          every seat researches the question

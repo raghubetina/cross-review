@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import agyBackend from "../plugins/cross-review/skills/cross-review/scripts/backends/agy.mjs";
 import claudeBackend from "../plugins/cross-review/skills/cross-review/scripts/backends/claude.mjs";
 import codexBackend from "../plugins/cross-review/skills/cross-review/scripts/backends/codex.mjs";
-import { HOST_ENVIRONMENT, configReport, keepDecisions, parseDecisions, readConfig } from "../plugins/cross-review/skills/cross-review/scripts/runtime.mjs";
+import { HOST_ENVIRONMENT, configReport, keepDecisions, onHostModel, parseDecisions, readConfig, researchConfig } from "../plugins/cross-review/skills/cross-review/scripts/runtime.mjs";
 
 for (const name of [...HOST_ENVIRONMENT, "CROSS_REVIEW_DEPTH", "CROSS_REVIEW_AGY_AUTH"]) delete process.env[name];
 
@@ -21,6 +21,7 @@ const REVIEWERS = { codex: codexBackend, claude: claudeBackend, agy: agyBackend 
 const ASTRA = { agent: "codex", model: "gpt-6.2-astra", effort: "xhigh", speed: "ultrafast" };
 const SOL = { agent: "codex", model: "gpt-6.2-sol", effort: "max", speed: "regular" };
 const FABLE = { agent: "claude", model: "claude-fable-5-2", effort: "xhigh" };
+const OPUS = { agent: "claude", model: "claude-opus-5-5", effort: "xhigh" };
 const NEON = { agent: "agy", model: "gemini-4-neon-xhigh" };
 
 const SCRATCH = [];
@@ -137,6 +138,9 @@ test("an empty list stops the search, so a repository can turn off a default abo
   const found = readConfig(repo, REVIEWERS, home);
   assert.deepEqual(found.review.entries, []);
   assert.equal(found.research.file, path.join(home, ".cross-review.json"));
+  // Research that follows an empty review list uses the default researchers, and config says so.
+  writeConfig(home, { review: [] });
+  assert.match(configReport(repo, REVIEWERS, home), /^Research: no file sets it, so research uses the review list, which is empty: a request that names no agent uses the default\.$/m);
 });
 
 test("a file that cannot be used fails, naming the file and the entry", () => {
@@ -173,7 +177,7 @@ test("config shows each list, the file it came from, and whether Git keeps the f
   writeConfig(repo, { review: [ASTRA, NEON] });
   const untracked = configReport(repo, REVIEWERS, HOME);
   assert.match(untracked, /^Review, from .*\.cross-review\.json:\n {2}codex --model gpt-6\.2-astra --effort xhigh --speed ultrafast\n {2}agy --model gemini-4-neon-xhigh$/m);
-  assert.match(untracked, /^Research: not configured/m);
+  assert.match(untracked, /^Research: no file sets it, so research uses the review list\.$/m);
   assert.match(untracked, /is untracked and not ignored, so a review of the working tree includes it/);
 
   fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), ".cross-review.json\n", "utf8");
@@ -304,6 +308,154 @@ test("a review across the list refuses settings meant for one reviewer, and repo
   assert.equal(jobIds(partial.stdout).length, 1);
   assert.match(partial.stdout, /== agy --model gemini-4-neon-xhigh\nCross Review error: .*CROSS_REVIEW_AGY_AUTH=login/);
   assert.match(review(repo, ["result", "review-0000000-abcdef"], environment(logDirectory)).stderr, /No review job review-0000000-abcdef in /);
+});
+
+test("a review that names no reviewer skips the listed one on the host's model", () => {
+  const repo = createRepo();
+  writeConfig(repo, { review: [FABLE, OPUS, ASTRA] });
+  fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), ".cross-review.json\n", "utf8");
+  const logDirectory = scratchDir("cross-review-config-logs-");
+  const env = environment(logDirectory, { CLAUDECODE: "1" });
+  const claudeModels = () => calls(path.join(logDirectory, "claude.jsonl")).map((call) => call.args[call.args.indexOf("--model") + 1]);
+
+  // Case and a bracketed variant, as of Claude Code's 1M-context models, still name the same model.
+  const started = review(repo, ["--host-model", "Claude-Opus-5-5[1m]", "working"], env);
+  assert.equal(started.status, 0, started.stderr || started.stdout);
+  assert.ok(started.stdout.includes("== claude --model claude-opus-5-5 --effort xhigh\nSkipped, since the agent running this review uses this model."), started.stdout);
+  const ids = jobIds(started.stdout);
+  assert.equal(ids.length, 2);
+  // The host model before a job ID is read as the option's value, so the ID still finds its reviewer.
+  for (const id of ids) assert.equal(review(repo, ["result", "--host-model", "claude-opus-5-5", id, "--wait"], env).status, 0);
+  assert.deepEqual(claudeModels(), ["claude-fable-5-2"]);
+  assert.deepEqual(calls(path.join(logDirectory, "codex.jsonl")).map((call) => call.model), ["gpt-6.2-astra"]);
+
+  // A decision on a finding the skipped reviewer holds starts nothing.
+  const opus = reviewWith("claude", repo, ["--model", "claude-opus-5-5", "--allow-self", "working", "--wait"], env);
+  assert.equal(opus.status, 0, opus.stderr);
+  const opusFinding = opus.stdout.match(/F-[0-9a-f]{6}/)[0];
+  const held = review(repo, ["--host-model", "claude-opus-5-5", "again", "--", `reject ${opusFinding}: intentional`], env);
+  assert.equal(held.status, 1);
+  assert.match(held.stderr, new RegExp(`claude --model claude-opus-5-5 --effort xhigh has the finding ${opusFinding}, but it runs the --host-model, so this line skips it and nothing was started\\. Name that reviewer, with its --model and --allow-self, to decide on it\\.`));
+  assert.equal(claudeModels().length, 2);
+
+  // A reset still reaches every listed reviewer.
+  const reset = review(repo, ["--host-model", "claude-opus-5-5", "reset"], env);
+  assert.equal(reset.status, 0, reset.stderr);
+  assert.match(reset.stdout, /== claude --model claude-opus-5-5 --effort xhigh\nReset active \S+ review session for main\./);
+
+  // When every listed reviewer is on the host's model, none starts.
+  const lone = createRepo();
+  writeConfig(lone, { review: [OPUS] });
+  const refused = review(lone, ["--host-model", "claude-opus-5-5", "working"], env);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /Every reviewer .*\.cross-review\.json lists runs claude-opus-5-5, the model of the agent running this, so none was started\. Name a reviewer, with --allow-self for the agent running this, to run one anyway\./);
+  assert.match(review(lone, ["--host-model", "../opus", "working"], env).stderr, /--host-model \.\.\/opus is not a model name/);
+  assert.equal(claudeModels().length, 2);
+
+  // agy names its Claude models with their effort, so an agy host on Opus skips the Claude Opus entry too.
+  const fromAgy = review(lone, ["--host-model", "claude-opus-5-5-high", "working"], { ...env, ANTIGRAVITY_AGENT: "1" });
+  assert.equal(fromAgy.status, 1);
+  assert.match(fromAgy.stderr, /Every reviewer .* lists runs claude-opus-5-5-high, the model of the agent running this, so none was started\. Name a reviewer to run one anyway\./);
+  assert.equal(claudeModels().length, 2);
+
+  // With no host the environment reveals, the name given still matches the same name listed.
+  writeConfig(lone, { review: [NEON] });
+  const unknownHost = { ...env };
+  delete unknownHost.CLAUDECODE;
+  const exact = review(lone, ["--host-model", "gemini-4-neon-xhigh", "working"], unknownHost);
+  assert.equal(exact.status, 1);
+  assert.match(exact.stderr, /Every reviewer .* lists runs gemini-4-neon-xhigh, the model of the agent running this, so none was started\. Name a reviewer to run one anyway\./);
+  assert.deepEqual(calls(path.join(logDirectory, "agy.jsonl")), []);
+});
+
+test("an entry is on the host's model only when both name that model, at any effort", () => {
+  assert.equal(onHostModel(OPUS, "claude-opus-5-5", REVIEWERS, "claude"), true);
+  assert.equal(onHostModel({ ...OPUS, model: "claude-opus-5-5[1m]" }, "CLAUDE-OPUS-5-5", REVIEWERS, "claude"), true);
+  assert.equal(onHostModel(OPUS, "claude-opus-5", REVIEWERS, "claude"), false);
+  assert.equal(onHostModel(OPUS, null, REVIEWERS, "claude"), false);
+  // An entry without a model runs the agent's own default, which could be any model.
+  assert.equal(onHostModel({ agent: "claude", model: null }, "claude-opus-5-5", REVIEWERS, "claude"), false);
+  // agy's model names end in their effort, so one model at two efforts matches...
+  assert.equal(onHostModel(NEON, "gemini-4-neon-high", REVIEWERS, "agy"), true);
+  assert.equal(onHostModel(NEON, "gemini-4-neon", REVIEWERS, "agy"), true);
+  assert.equal(onHostModel(NEON, "gemini-4-argon-xhigh", REVIEWERS, "agy"), false);
+  // ...whichever side agy names, since it also serves other companies' models.
+  assert.equal(onHostModel(OPUS, "claude-opus-5-5-high", REVIEWERS, "agy"), true);
+  assert.equal(onHostModel({ agent: "agy", model: "claude-opus-5-5-high" }, "claude-opus-5-5", REVIEWERS, "claude"), true);
+  // Elsewhere a final word is part of the name.
+  assert.equal(onHostModel({ agent: "codex", model: "gpt-6.2-high" }, "gpt-6.2", REVIEWERS, "codex"), false);
+  assert.equal(onHostModel(OPUS, "claude-opus-5-5-high", REVIEWERS, "claude"), false);
+  // Identical names always match, and a host the environment does not reveal is read by the entry's rules.
+  assert.equal(onHostModel({ agent: "codex", model: "gemini-4-neon-xhigh" }, "gemini-4-neon-xhigh", REVIEWERS, "agy"), true);
+  for (const hostModel of ["gemini-4-neon-xhigh", "GEMINI-4-NEON-XHIGH[1m]", "gemini-4-neon-high"]) {
+    assert.equal(onHostModel(NEON, hostModel, REVIEWERS, null), true, hostModel);
+  }
+  assert.equal(onHostModel(OPUS, "claude-opus-5-5", REVIEWERS, null), true);
+  assert.equal(onHostModel(OPUS, "claude-opus-5-5-high", REVIEWERS, null), false);
+});
+
+test("research checks a bare --model or --speed against what the file lists before skipping", () => {
+  const repo = createRepo();
+  const logDirectory = scratchDir("cross-review-config-logs-");
+  const research = (env, args) => command(process.execPath, [RESEARCH, "--dir", repo, ...args], { cwd: repo, env, allowFailure: true });
+  // From agy on Neon, skipping the agy seat would otherwise leave Claude alone to take a Gemini model.
+  writeConfig(repo, { research: [NEON, FABLE] });
+  const bare = research(environment(logDirectory, { ANTIGRAVITY_AGENT: "1" }), ["research", "--host-model", "gemini-4-neon-high", "--model", "gemini-4-neon-xhigh", "--", "Which runners shard?"]);
+  assert.equal(bare.status, 1);
+  assert.match(bare.stderr, /With more than one kind of researcher, say which one a model is for, as in --model agy=gemini-4-neon-xhigh\./);
+  // From Codex on Sol, a bare --speed has no seat left to set, and the error says why.
+  writeConfig(repo, { research: [SOL, FABLE] });
+  const speed = research(environment(logDirectory, { CODEX_THREAD_ID: "host-thread" }), ["research", "--host-model", "gpt-6.2-sol", "--speed", "fast", "--", "Which runners shard?"]);
+  assert.equal(speed.status, 1);
+  assert.match(speed.stderr, /No researcher in this round has a speed setting, since the seats from the file that have one would run the --host-model and were skipped, so --speed fast has nothing to set\./);
+  assert.deepEqual([...calls(path.join(logDirectory, "claude.jsonl")), ...calls(path.join(logDirectory, "codex.jsonl")), ...calls(path.join(logDirectory, "agy.jsonl"))], []);
+});
+
+test("research takes the nearest research list, or else the review list", () => {
+  const home = scratchDir("cross-review-config-research-home-");
+  const repo = scratchDir("cross-review-config-research-repo-");
+  writeConfig(repo, { review: [ASTRA] });
+  // A research list further up wins over a nearer review list.
+  writeConfig(home, { research: [SOL] });
+  assert.deepEqual(researchConfig(repo, REVIEWERS, home), { file: path.join(home, ".cross-review.json"), entries: [{ ...SOL }], list: "research" });
+  // With no research list anywhere, the nearest review list serves.
+  writeConfig(home, { review: [NEON] });
+  assert.deepEqual(researchConfig(repo, REVIEWERS, home), { file: path.join(repo, ".cross-review.json"), entries: [{ ...ASTRA }], list: "review" });
+  // An empty research list is set, so research uses the default researchers.
+  writeConfig(repo, { review: [ASTRA], research: [] });
+  assert.deepEqual(researchConfig(repo, REVIEWERS, home).entries, []);
+  assert.equal(researchConfig(scratchDir("cross-review-config-none-"), REVIEWERS, scratchDir("cross-review-config-none-home-")), null);
+});
+
+test("research without a research list seats the reviewers, except the one on the host's model", () => {
+  const repo = createRepo();
+  writeConfig(repo, { review: [SOL, FABLE] });
+  const logDirectory = scratchDir("cross-review-config-logs-");
+  const env = environment(logDirectory, { CLAUDECODE: "1" });
+  const research = (args) => command(process.execPath, [RESEARCH, "--dir", repo, ...args], { cwd: repo, env, allowFailure: true });
+  const started = research(["research", "--host-model", "claude-fable-5-2", "--wait", "--", "Which test runners shard?"]);
+  assert.equal(started.status, 0, started.stderr || started.stdout);
+  assert.match(started.stdout, /^Seats from: .*\.cross-review\.json, its review list$/m);
+  assert.match(started.stdout, /^Skipped claude --model claude-fable-5-2 --effort xhigh, since the agent running this uses that model and does its own research\.$/m);
+  assert.deepEqual(calls(path.join(logDirectory, "codex.jsonl")).map((call) => call.model), ["gpt-6.2-sol"]);
+  assert.deepEqual(calls(path.join(logDirectory, "claude.jsonl")), []);
+
+  // A seat is skipped by the model it would run, so --model can move it off the host's model...
+  const moved = research(["research", "--host-model", "claude-fable-5-2", "--model", "claude=claude-opus-5-5", "--wait", "--", "A second question?"]);
+  assert.equal(moved.status, 0, moved.stderr || moved.stdout);
+  assert.doesNotMatch(moved.stdout, /^Skipped/m);
+  assert.deepEqual(calls(path.join(logDirectory, "claude.jsonl")).map((call) => call.args[call.args.indexOf("--model") + 1]), ["claude-opus-5-5"]);
+  // ...or onto it, and an override for a kind whose every seat was skipped starts nothing.
+  const onto = research(["research", "--host-model", "claude-opus-5-5", "--model", "claude=claude-opus-5-5", "--", "A third question?"]);
+  assert.equal(onto.status, 1);
+  assert.match(onto.stderr, /--model claude=claude-opus-5-5 is for claude, whose seats from the file would run the --host-model, so they were skipped and nothing was started\. Name researchers with --with to seat one anyway\./);
+  assert.equal(calls(path.join(logDirectory, "claude.jsonl")).length, 1);
+
+  writeConfig(repo, { review: [FABLE] });
+  const refused = research(["research", "--host-model", "claude-fable-5-2", "--", "Another question?"]);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /Every agent .*\.cross-review\.json lists for review would run claude-fable-5-2, the model of the agent running this, which does its own research, so no round was started\. Name researchers with --with\./);
+  assert.match(research(["status", "--host-model", "bad model"]).stderr, /--host-model bad model is not a model name/);
 });
 
 test("an empty review list leaves the default reviewer in charge", () => {

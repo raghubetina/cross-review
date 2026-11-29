@@ -16,10 +16,12 @@ import {
   CAPABILITIES,
   configReport,
   detectHost,
+  formatEntry,
   nearMiss,
+  onHostModel,
   parseReviewerOutput,
-  readConfig,
   readOptionFile,
+  researchConfig,
   resolveRepository,
   reviewerEnvironment,
   schemaErrors,
@@ -117,7 +119,7 @@ function usage() {
   const script = "cross-research.mjs";
   return `Cross Research
 
-Researchers: ${Object.keys(BACKENDS).join(", ")}. Without --with, the researchers the nearest .cross-review.json lists take part, or else every researcher other than the agent running this, except one that runs only when named.${notes.join("")}
+Researchers: ${Object.keys(BACKENDS).join(", ")}. Without --with, the researchers the nearest .cross-review.json lists take part, or its reviewers when no file lists researchers, except one on the --host-model; or else every researcher other than the agent running this, except one that runs only when named.${notes.join("")}
 
 Usage:
   ${script} research [-- question]
@@ -146,6 +148,7 @@ Options:
   --model <name=model>         Model for one kind of researcher; a bare model when there is only one kind
   --effort <level>             For every seat, or <name=level> for one kind. ${efforts.join("; ")}
   --speed <speed>              Like --effort, for a researcher with speeds: ${speeds.join("; ")}
+  --host-model <model>         The model of the agent running this, which a list from .cross-review.json then skips
   --capability <mode>          ${CAPABILITIES.join("|")} (default: ${DEFAULT_CAPABILITY}${restricted.join("")})
   --timeout-minutes <number>   Hard limit for each researcher (default: none)
   --wait                       Run a round in the foreground; block status/result until the round ends
@@ -207,6 +210,7 @@ export function parseArguments(argv) {
     models: {},
     efforts: {},
     speeds: {},
+    hostModel: null,
     capability: null,
     timeoutMinutes: null,
     wait: false,
@@ -238,7 +242,11 @@ export function parseArguments(argv) {
     else if (argument === "--model") perResearcher(options.models, value(), argument);
     else if (argument === "--effort") perResearcher(options.efforts, value(), argument);
     else if (argument === "--speed") perResearcher(options.speeds, value(), argument);
-    else if (argument === "--capability") {
+    else if (argument === "--host-model") {
+      // Accepted with any command, so that the host can always pass it; only a list from the file uses it.
+      options.hostModel = value();
+      if (!SAFE_VALUE.test(options.hostModel)) throw new Error(`--host-model ${options.hostModel} is not a model name: it must start with a letter or digit and hold no spaces.`);
+    } else if (argument === "--capability") {
       options.capability = value();
       if (!CAPABILITIES.includes(options.capability)) throw new Error(`--capability must be one of ${CAPABILITIES.join(", ")}; got ${options.capability}.`);
     } else if (argument === "--timeout-minutes") options.timeoutMinutes = positiveNumber(value(), argument, MAX_TIMEOUT_MINUTES);
@@ -630,19 +638,30 @@ function capabilityFor(options, backend, current = null) {
   return capabilities.includes(wanted) ? wanted : capabilities[0];
 }
 
-function validateOverrides(options, seats) {
+// Kinds whose seats from the file were all skipped as the host's model get an
+// error that says so, rather than one saying they are not taking part.
+function validateOverrides(options, seats, skippedKinds = new Set()) {
   for (const [name, model] of Object.entries(options.models)) {
     if (!SAFE_VALUE.test(model)) throw new Error(`--model ${name === "all" ? model : `${name}=${model}`} is not a model name: it must start with a letter or digit and hold no spaces.`);
   }
   const kinds = new Set(seats.map((seat) => seat.backend));
   if (options.speeds.all && !seats.some((seat) => BACKENDS[seat.backend].speeds)) {
-    throw new Error(`No researcher in this round has a speed setting, so --speed ${options.speeds.all} has nothing to set.`);
+    const skippedSpeeds = [...skippedKinds].some((name) => BACKENDS[name].speeds);
+    throw new Error(`No researcher in this round has a speed setting${skippedSpeeds ? ", since the seats from the file that have one would run the --host-model and were skipped" : ""}, so --speed ${options.speeds.all} has nothing to set.`);
   }
   for (const [option, values] of [["--model", options.models], ["--effort", options.efforts], ["--speed", options.speeds]]) {
     for (const name of Object.keys(values)) {
-      if (name !== "all" && !kinds.has(name)) throw new Error(`${option} ${name}=${values[name]} names a researcher that is not taking part in this round.`);
+      if (name !== "all" && !kinds.has(name)) {
+        throw new Error(skippedKinds.has(name)
+          ? `${option} ${name}=${values[name]} is for ${name}, whose seats from the file would run the --host-model, so they were skipped and nothing was started. Name researchers with --with to seat one anyway.`
+          : `${option} ${name}=${values[name]} names a researcher that is not taking part in this round.`);
+      }
     }
   }
+  refuseBareModel(options, kinds);
+}
+
+function refuseBareModel(options, kinds) {
   if (options.models.all && kinds.size > 1) {
     throw new Error(`With more than one kind of researcher, say which one a model is for, as in --model ${[...kinds][0]}=${options.models.all}.`);
   }
@@ -1438,6 +1457,7 @@ async function prepareRound(parsed, repoRoot, root, env = process.env) {
     let seats;
     let mode;
     let seatsFrom = null;
+    let skippedKinds = new Set();
     if (parsed.command === "again") {
       thread = loadThread(root, chooseJob(root, parsed.id).thread_id);
       // A round whose worker died is settled under the same hold of the lock
@@ -1467,9 +1487,20 @@ async function prepareRound(parsed, repoRoot, root, env = process.env) {
       if (!text) throw new Error(`Give the ${parsed.command === "brainstorm" ? "problem" : "question"} after --.`);
       if (options.mode && options.mode !== parsed.command) throw new Error(`--mode applies to again; ${parsed.command} always starts a ${parsed.command} thread.`);
       mode = parsed.command;
-      const listed = options.with ? null : readConfig(options.dir, BACKENDS, undefined, ["research"]).research;
-      const presets = listed?.entries.length ? listed.entries : null;
-      if (presets) seatsFrom = listed.file;
+      const listed = options.with ? null : researchConfig(options.dir, BACKENDS);
+      // The agent running this does its own research, so a seat that would run
+      // its model, after the command line's --model, would repeat it.
+      // A bare --model is checked against every listed kind first, since a skip could leave one kind to take a model meant for another.
+      refuseBareModel(options, new Set((listed?.entries ?? []).map((entry) => entry.agent)));
+      const runs = (entry) => ({ ...entry, model: options.models[entry.agent] ?? options.models.all ?? entry.model });
+      const skipped = (listed?.entries ?? []).filter((entry) => onHostModel(runs(entry), options.hostModel, BACKENDS, detectHost(env)));
+      const presets = listed?.entries.length ? listed.entries.filter((entry) => !skipped.includes(entry)) : null;
+      if (presets && !presets.length) {
+        throw new Error(`Every agent ${listed.file} lists${listed.list === "review" ? " for review" : ""} would run ${options.hostModel}, the model of the agent running this, which does its own research, so no round was started. Name researchers with --with.`);
+      }
+      if (presets) seatsFrom = listed.list === "review" ? `${listed.file}, its review list` : listed.file;
+      for (const entry of skipped) notices.push(`Skipped ${formatEntry(runs(entry))}, since the agent running this uses that model and does its own research.`);
+      skippedKinds = new Set(skipped.map((entry) => entry.agent));
       const names = options.with ?? (presets ? presets.map((entry) => entry.agent) : defaultPanel(env));
       validateResearcherNames(names);
       const taken = new Set();
@@ -1488,7 +1519,7 @@ async function prepareRound(parsed, repoRoot, root, env = process.env) {
         ledger: {}
       };
     }
-    validateOverrides(options, seats);
+    validateOverrides(options, seats, skippedKinds);
     refuseSeats(seats, env);
 
     const number = thread.rounds.length + 1;
@@ -1800,6 +1831,7 @@ function renderJob(root, job, full = false) {
     `${thread.mode === "brainstorm" ? "Problem" : "Question"}: ${clip(thread.question, 400)}`
   ];
   if (job.seats_from) lines.push(`Seats from: ${job.seats_from}`);
+  for (const notice of job.notices ?? []) lines.push(notice);
   if (job.round > 1 && round.text) lines.push(`This round: ${clip(round.text, 400)}`);
   if (round.shared) lines.push(`Shared: each seat saw ${job.mode === "brainstorm" ? "the pool of ideas so far" : "the other seats' last claims"}.`);
   if (round.decisions.length) {

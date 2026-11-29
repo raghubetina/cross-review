@@ -87,7 +87,9 @@ export function nearMiss(word, candidates) {
   return best && best[1] > 0 && best[1] <= limit ? best[0] : null;
 }
 
-export function selectReviewer(reviewers, argv, env = process.env) {
+// With fallback off, a line that names no reviewer returns none, after the
+// same checks for a misspelled one.
+export function selectReviewer(reviewers, argv, env = process.env, { fallback = true } = {}) {
   const [first, ...rest] = argv;
   if (first !== undefined && Object.hasOwn(reviewers, first)) return { reviewer: reviewers[first], argv: rest };
   const names = Object.keys(reviewers);
@@ -98,6 +100,7 @@ export function selectReviewer(reviewers, argv, env = process.env) {
   if (meant && (command === undefined || command.startsWith("-") || SCOPES.has(command) || ACTIONS.has(command))) {
     throw new Error(`There is no ${first} reviewer. Did you mean ${meant}?`);
   }
+  if (!fallback) return { reviewer: null, argv };
   const others = names.filter((name) => name !== detectHost(env) && !reviewers[name].explicitOnly);
   if (others.length === 1) return { reviewer: reviewers[others[0]], argv };
   throw new Error(`Name a reviewer as the first argument: ${names.join(" or ")}.`);
@@ -149,6 +152,9 @@ export function validateBackend(candidate) {
   if (!candidate.effortLevels.includes(candidate.defaultEffort)) {
     throw new Error(`Backend ${candidate.name} default effort ${candidate.defaultEffort} is not one of its effort levels.`);
   }
+  if (candidate.speeds !== undefined && (!Array.isArray(candidate.speeds) || !candidate.speeds.length || candidate.speeds.some((speed) => typeof speed !== "string"))) {
+    throw new Error(`Backend ${candidate.name} speeds must be a non-empty list of names.`);
+  }
   for (const capability of capabilitiesOf(candidate)) {
     for (const key of ["tools", "repoScope", "truncation"]) {
       const value = candidate.prompt?.[capability]?.[key];
@@ -171,6 +177,226 @@ function artifactRelative() {
 
 function allArtifactDirectories() {
   return artifactDirectories.join(", ");
+}
+
+// The reviewer's own directory, which a model's directory sits inside.
+function artifactBase() {
+  return backend.artifactBase ?? backend.artifactDirectory;
+}
+
+export const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:@/+[\]-]{0,199}$/;
+const JOB_ID = /^review-[a-z0-9]+-[0-9a-f]{6}$/;
+const MODEL_LANES = "models";
+
+// Each model named with --model keeps its own sessions and jobs, in its own
+// directory under the reviewer's, so two models of one reviewer never share a
+// conversation. A review without --model keeps the reviewer's own directory.
+// A name that is not already a lowercase directory name gets a hash of itself,
+// after an underscore no plain name holds, so that no two names share one
+// even on a file system that ignores case.
+function laneName(model) {
+  if (/^[a-z0-9][a-z0-9.-]{0,99}$/.test(model)) return model;
+  const readable = model.toLowerCase().replace(/[^a-z0-9.-]+/g, "-").slice(0, 80);
+  return `${readable}_${crypto.createHash("sha256").update(model).digest("hex").slice(0, 16)}`;
+}
+
+function inLane(reviewer, lane) {
+  if (!lane) return reviewer;
+  return { ...reviewer, artifactBase: reviewer.artifactDirectory, artifactDirectory: `${reviewer.artifactDirectory}/${MODEL_LANES}/${lane}`, lane };
+}
+
+function laneRoot(repoRoot, reviewer, lane) {
+  return path.join(repoRoot, ...inLane(reviewer, lane).artifactDirectory.split("/"));
+}
+
+// A model's directory and the one holding it are real directories or absent,
+// so a link never carries a review's state somewhere else.
+function refuseLinkedLane(repoRoot, reviewer, lane) {
+  if (!lane) return;
+  const models = path.join(laneRoot(repoRoot, reviewer, null), MODEL_LANES);
+  for (const directory of [models, path.join(models, lane)]) {
+    const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new Error(`${directory} is not a real directory, so the runtime leaves it alone.`);
+  }
+}
+
+// null, the reviewer's own directory, first.
+function lanesOf(repoRoot, reviewer) {
+  const directory = path.join(laneRoot(repoRoot, reviewer, null), MODEL_LANES);
+  // Neither a link nor a file in its place is followed.
+  const lanes = fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()
+    ? fs.readdirSync(directory, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
+    : [];
+  return [null, ...lanes];
+}
+
+function activeSessionsIn(root, branch) {
+  return taskDirectories(root)
+    .map((directory) => readJson(path.join(directory, "session.json")))
+    .filter((session) => session?.version === STATE_VERSION && session.active && session.branch === branch);
+}
+
+function laneFor(model) {
+  return model ? laneName(model) : null;
+}
+
+// Where the sessions active on this branch are, for a request that found none
+// at the model it named. A session that an earlier version started with
+// --model is in the reviewer's own directory, and goes on without --model.
+function otherModelsHint(repoRoot) {
+  const reviewer = { artifactDirectory: artifactBase() };
+  const branch = currentBranchIdentity(repoRoot);
+  const named = [];
+  const unnamed = [];
+  for (const candidate of lanesOf(repoRoot, reviewer).filter((lane) => lane !== (backend.lane ?? null))) {
+    for (const session of activeSessionsIn(laneRoot(repoRoot, reviewer, candidate), branch)) {
+      if (candidate) named.push(session.explicit_model ?? candidate);
+      else unnamed.push(session.explicit_model ? `one that an earlier version started with --model ${session.explicit_model}` : "one at the default model");
+    }
+  }
+  const parts = [...(named.length ? [`one for ${[...new Set(named)].join(" and ")}, which goes on with the --model that started it`] : []), ...unnamed.map((part) => `${part}, which goes on without --model`)];
+  return parts.length ? ` ${label()} has ${parts.join("; and ")} on this branch.` : "";
+}
+
+function laneHoldingSession(repoRoot, reviewer, id) {
+  return lanesOf(repoRoot, reviewer).find((lane) => taskDirectories(laneRoot(repoRoot, reviewer, lane))
+    .some((directory) => readJson(path.join(directory, "session.json"))?.session_id === id));
+}
+
+function findJobOwner(repoRoot, reviewers, id) {
+  for (const reviewer of Object.values(reviewers)) {
+    for (const lane of lanesOf(repoRoot, reviewer)) {
+      if (fs.existsSync(path.join(laneRoot(repoRoot, reviewer, lane), "jobs", `${id}.json`))) return { reviewer, lane };
+    }
+  }
+  return null;
+}
+
+// Settings that name the agents a review or research round uses, so a request
+// need not repeat them. The nearest .cross-review.json that sets a list wins,
+// searching the starting directory and every one above it, then the home
+// directory, so a file in ~ holds a default and one in a repository overrides it.
+export const CONFIG_FILE = ".cross-review.json";
+const CONFIG_LISTS = ["review", "research"];
+const ENTRY_KEYS = ["agent", "model", "effort", "speed"];
+
+function configEntry(entry, where, reviewers) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error(`${where} must be an object such as {"agent": "codex", "model": "gpt-6.2-astra"}.`);
+  }
+  const unknown = Object.keys(entry).filter((key) => !ENTRY_KEYS.includes(key));
+  if (unknown.length) throw new Error(`${where} has ${unknown.map((key) => JSON.stringify(key)).join(", ")}; an entry holds only ${ENTRY_KEYS.join(", ")}.`);
+  const reviewer = typeof entry.agent === "string" && Object.hasOwn(reviewers, entry.agent) ? reviewers[entry.agent] : null;
+  if (!reviewer) {
+    const meant = typeof entry.agent === "string" ? nearMiss(entry.agent, Object.keys(reviewers)) : null;
+    throw new Error(`${where} needs "agent": one of ${Object.keys(reviewers).join(", ")}${meant ? `; did you mean ${meant}?` : "."}`);
+  }
+  for (const key of ["model", "effort", "speed"]) {
+    if (entry[key] !== undefined && (typeof entry[key] !== "string" || !entry[key])) throw new Error(`${where}: "${key}" must be a non-empty string.`);
+  }
+  if (entry.model !== undefined && !MODEL_NAME.test(entry.model)) {
+    throw new Error(`${where}: "${entry.model}" is not a model name: it must start with a letter or digit and hold no spaces.`);
+  }
+  if (entry.effort !== undefined && !reviewer.effortLevels.includes(entry.effort)) {
+    throw new Error(`${where}: ${reviewer.reviewerLabel} has no effort ${entry.effort}; use ${reviewer.effortLevels.join(", ")}.`);
+  }
+  if (entry.speed !== undefined && !reviewer.speeds) throw new Error(`${where}: ${reviewer.reviewerLabel} has no speed setting.`);
+  if (entry.speed !== undefined && !reviewer.speeds.includes(entry.speed)) {
+    throw new Error(`${where}: ${reviewer.reviewerLabel} has no speed ${entry.speed}; use ${reviewer.speeds.join(", ")}.`);
+  }
+  return { agent: entry.agent, model: entry.model ?? null, effort: entry.effort ?? null, speed: entry.speed ?? null };
+}
+
+// Only the wanted lists' entries are checked, so a mistake in a list this
+// search does not use cannot fail it.
+function readConfigFile(file, reviewers, wanted = CONFIG_LISTS) {
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    // JSON.parse does not say which file it was reading.
+    throw new Error(`${file} could not be read as JSON: ${error.message}`);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(`${file} must hold an object with a "review" list, a "research" list, or both.`);
+  const unknown = Object.keys(data).filter((key) => !CONFIG_LISTS.includes(key));
+  if (unknown.length) throw new Error(`${file} has ${unknown.map((key) => JSON.stringify(key)).join(", ")}; it holds only "review" and "research".`);
+  const lists = {};
+  for (const key of wanted.filter((name) => data[name] !== undefined)) {
+    if (!Array.isArray(data[key])) throw new Error(`${file}: "${key}" must be a list of agents.`);
+    lists[key] = data[key].map((entry, index) => configEntry(entry, `${file}: ${key}[${index}]`, reviewers));
+  }
+  const seen = new Set();
+  for (const entry of lists.review ?? []) {
+    const key = `${entry.agent} ${entry.model ? laneName(entry.model) : ""}`;
+    if (seen.has(key)) {
+      throw new Error(`${file} lists ${entry.agent} ${entry.model ?? "with its default model"} twice under "review". Each model keeps one review conversation, so give each entry a model of its own.`);
+    }
+    seen.add(key);
+  }
+  return lists;
+}
+
+export function configSearchPath(startDirectory, home = os.homedir()) {
+  const directories = [];
+  for (let current = path.resolve(startDirectory); ; current = path.dirname(current)) {
+    directories.push(current);
+    if (path.dirname(current) === current) break;
+  }
+  if (home && !directories.includes(path.resolve(home))) directories.push(path.resolve(home));
+  return directories;
+}
+
+// An empty list counts as set, so a repository can turn off the default above
+// it. The search stops once each wanted list is found, so a file further up
+// that only the other skill reads cannot fail this one.
+export function readConfig(startDirectory, reviewers, home = os.homedir(), wanted = CONFIG_LISTS) {
+  const found = { review: null, research: null };
+  for (const directory of configSearchPath(startDirectory, home)) {
+    if (wanted.every((key) => found[key])) break;
+    const file = path.join(directory, CONFIG_FILE);
+    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+    const lists = readConfigFile(file, reviewers, wanted.filter((key) => !found[key]));
+    for (const key of wanted) if (!found[key] && lists[key]) found[key] = { file, entries: lists[key] };
+  }
+  return found;
+}
+
+export function formatEntry(entry) {
+  return [entry.agent, ...["model", "effort", "speed"].flatMap((key) => (entry[key] ? [`--${key}`, entry[key]] : []))].join(" ");
+}
+
+function gitStanding(file) {
+  const directory = path.dirname(file);
+  if (git(directory, ["rev-parse", "--show-toplevel"], { allowFailure: true }).status !== 0) return null;
+  const name = path.basename(file);
+  if (git(directory, ["ls-files", "--error-unmatch", "--", name], { allowFailure: true }).status === 0) {
+    return "tracked, so everyone who clones the repository uses it";
+  }
+  if (git(directory, ["check-ignore", "-q", "--", name], { allowFailure: true }).status === 0) return "ignored by Git, so it stays yours";
+  return `untracked and not ignored, so a review of the working tree includes it: add ${CONFIG_FILE} to your global gitignore to keep it yours, or commit it to share it`;
+}
+
+export function configReport(startDirectory, reviewers, home = os.homedir()) {
+  const config = readConfig(startDirectory, reviewers, home);
+  const lines = [];
+  const files = new Set();
+  for (const [key, what] of [["review", "Review"], ["research", "Research"]]) {
+    const list = config[key];
+    if (!list) {
+      lines.push(`${what}: not configured; a request that names no agent uses the default.`);
+      continue;
+    }
+    files.add(list.file);
+    lines.push(`${what}, from ${list.file}:`);
+    if (!list.entries.length) lines.push("  (an empty list: a request that names no agent uses the default)");
+    for (const entry of list.entries) lines.push(`  ${formatEntry(entry)}`);
+  }
+  for (const file of files) {
+    const standing = gitStanding(file);
+    if (standing) lines.push(`${file} is ${standing}.`);
+  }
+  lines.push(`Searched for ${CONFIG_FILE} in ${path.resolve(startDirectory)} and every directory above it, then ${home}.`);
+  return lines.join("\n");
 }
 
 const STATE_VERSION = 2;
@@ -212,8 +438,8 @@ const QUEUED_WITHOUT_WORKER_MS = 30_000;
 // cancellation, beyond the reviewer's five seconds to exit after SIGTERM.
 const CANCEL_WAIT_MS = 15_000;
 const SCOPES = new Set(["working", "branch", "commit", "range", "repo"]);
-const ACTIONS = new Set(["again", "new", "reset", "status", "result", "cite", "cancel", "prune", "help"]);
-const CONTROL_ACTIONS = ["status", "result", "cite", "cancel", "reset", "prune"];
+const ACTIONS = new Set(["again", "new", "reset", "status", "result", "cite", "cancel", "prune", "config", "help"]);
+const CONTROL_ACTIONS = ["status", "result", "cite", "cancel", "reset", "prune", "config"];
 const DEFAULT_PRUNE_DAYS = 30;
 const FILE_OPTIONS = { "--focus-file": "focusFile", "--rubric-file": "rubricFile", "--checklist-file": "checklistFile" };
 const CITE_CONTEXT_LINES = 3;
@@ -500,13 +726,14 @@ function usage(reviewers) {
   const available = Object.values(reviewers);
   const extra = available.flatMap((reviewer) => Object.values(reviewer.extraOptions ?? {}).map((option) => option.usage));
   const efforts = available.map((reviewer) => `${reviewer.name}: ${reviewer.effortLevels.join("|")} (default: ${reviewer.defaultEffort})`);
+  const speeds = available.filter((reviewer) => reviewer.speeds).map((reviewer) => `${reviewer.name}: ${reviewer.speeds.join("|")}`);
   const restricted = available
     .filter((reviewer) => reviewer.capabilities)
     .map((reviewer) => `; ${reviewer.name}: ${reviewer.capabilities.join("|")} only`);
   const notes = available.flatMap((reviewer) => (reviewer.usageNote ? [` ${reviewer.usageNote}`] : []));
   return `Cross Review
 
-Reviewers: ${Object.keys(reviewers).join(", ")}. Without one, the only reviewer other than the agent running this is used.${notes.join("")}
+Reviewers: ${Object.keys(reviewers).join(", ")}. Without one, a review runs every reviewer the nearest ${CONFIG_FILE} lists, or else the only reviewer other than the agent running this.${notes.join("")}
 
 Usage:
   ${script} [working]
@@ -522,6 +749,7 @@ Usage:
   ${script} cite [job-id]
   ${script} cancel [job-id]
   ${script} prune [--older-than <days>]
+  ${script} config                  the agents ${CONFIG_FILE} chooses here, and from which file
 
 Options:
   --dir <path>                 Target repository (default: current directory)
@@ -529,8 +757,9 @@ Options:
   --rubric-file <path>         Replace the finding and severity rules with this file's text
   --checklist-file <path>      Require one verdict per item listed in this file
   --resume-session <id>        Resume this repository's prior active session
-  --model <model>              Explicit reviewer model override
+  --model <model>              Explicit reviewer model; each model keeps its own sessions
   --effort <level>             ${efforts.join("; ")}
+  --speed <speed>              ${speeds.join("; ")} (default: the reviewer's own setting)
   --capability <mode>          ${CAPABILITIES.join("|")} (default: ${DEFAULT_CAPABILITY}${restricted.join("")})
   --allow-self                 Let the agent running this review too, in a fresh conversation
   --include-working            Include local changes with branch/commit/range
@@ -560,6 +789,7 @@ export function parseArguments(argv, activeBackend = backend) {
     resumeSessionId: null,
     model: null,
     effort: activeBackend.defaultEffort,
+    speed: null,
     capability: defaultCapabilityOf(activeBackend),
     backendOptions: Object.fromEntries(Object.values(extraOptions).map((option) => [option.key, null])),
     includeWorking: false,
@@ -608,6 +838,11 @@ export function parseArguments(argv, activeBackend = backend) {
     }
     if (argument === "--effort") {
       options.effort = takeValue(argv, index, argument);
+      index += 1;
+      continue;
+    }
+    if (argument === "--speed") {
+      options.speed = takeValue(argv, index, argument);
       index += 1;
       continue;
     }
@@ -669,6 +904,15 @@ export function parseArguments(argv, activeBackend = backend) {
   }
   if (!activeBackend.effortLevels.includes(options.effort)) {
     throw new Error(`Unsupported effort "${options.effort}". Use ${activeBackend.effortLevels.join(", ")}.`);
+  }
+  if (options.speed !== null && !activeBackend.speeds) {
+    throw new Error(`${activeBackend.reviewerLabel} has no speed setting, so it takes no --speed.`);
+  }
+  if (options.speed !== null && !activeBackend.speeds.includes(options.speed)) {
+    throw new Error(`Unsupported speed "${options.speed}". Use ${activeBackend.speeds.join(", ")}.`);
+  }
+  if (options.model !== null && !MODEL_NAME.test(options.model)) {
+    throw new Error(`--model ${options.model} is not a model name: it must start with a letter or digit and hold no spaces.`);
   }
   if (
     options.timeoutMinutes !== null &&
@@ -974,16 +1218,16 @@ function artifactRoot(repoRoot) {
 }
 
 function ensureArtifactRoot(repoRoot) {
-  const probe = `${artifactRelative()}/.probe`;
+  const probe = `${artifactBase()}/.probe`;
   const ignored = git(repoRoot, ["check-ignore", "-q", "--no-index", "--", probe], { allowFailure: true }).status === 0;
   if (!ignored) {
     const gitPath = git(repoRoot, ["rev-parse", "--git-path", "info/exclude"]).stdout.trim();
     const excludePath = path.isAbsolute(gitPath) ? gitPath : path.resolve(repoRoot, gitPath);
     fs.mkdirSync(path.dirname(excludePath), { recursive: true });
     const current = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : "";
-    if (!current.split(/\r?\n/).includes(`${artifactRelative()}/`)) {
+    if (!current.split(/\r?\n/).includes(`${artifactBase()}/`)) {
       const prefix = current && !current.endsWith("\n") ? "\n" : "";
-      fs.appendFileSync(excludePath, `${prefix}# ${label()} Review artifacts\n${artifactRelative()}/\n`, "utf8");
+      fs.appendFileSync(excludePath, `${prefix}# ${label()} Review artifacts\n${artifactBase()}/\n`, "utf8");
     }
   }
   const root = artifactRoot(repoRoot);
@@ -1653,10 +1897,15 @@ async function prepareJob(parsed, repoRoot, root, { focusFile = null, rubricFile
     let retiredEntry = !explicitlySelected && !entry ? latestRetiredSession(root, branch) : null;
     if (parsed.action === "again" && !entry) {
       if (retiredEntry) throw new Error(retiredSessionGuidance(branch));
-      throw new Error(`No active ${label()} review session exists for ${branch}; run a review first.`);
+      throw new Error(`No active ${label()} review session exists for ${branch}${backend.lane ? ` with ${parsed.options.model}` : ""}; run a review first.${otherModelsHint(repoRoot)}`);
     }
     if (explicitlySelected) {
       assertDestinationSessionAvailable(root, branch, entry.session.session_id);
+    }
+    if (explicitlySelected && parsed.options.model && parsed.options.model !== (entry.session.explicit_model ?? null)) {
+      throw new Error(
+        `${label()} review session ${entry.session.session_id} belongs to ${entry.session.explicit_model ?? "the default model"}, so it cannot resume with ${parsed.options.model}; a new model starts a conversation of its own.`
+      );
     }
     if (explicitlySelected && Number(entry.session.review_count ?? 0) === 0) {
       throw new Error(
@@ -1857,6 +2106,7 @@ async function prepareJob(parsed, repoRoot, root, { focusFile = null, rubricFile
       inherited_findings: inheritedFindings,
       model: parsed.options.model ?? entry.session.explicit_model ?? null,
       effort: parsed.options.effort,
+      speed: parsed.options.speed,
       capability: parsed.options.capability,
       checkout_warning: null,
       decision_warning: decisionWarning(parsed.focus, plannedLedger),
@@ -3148,6 +3398,7 @@ export function parseReviewerOutput(invocation, activeBackend = backend, schema 
     conversationId: parsed.conversationId ?? null,
     usage: parsed.usage ?? null,
     models: parsed.models ?? [],
+    notices: parsed.notices ?? [],
     degraded: !structured,
     schemaErrors: errors
   };
@@ -3234,7 +3485,7 @@ function artifactMarkdown(job, session, parsedOutput, invocation, status = "comp
   const reviewBody = parsedOutput?.structured
     ? renderStructured(parsedOutput.structured)
     : parsedOutput?.rawResult || `(${label()} did not return a usable review.)`;
-  const warnings = [job.decision_warning, job.context_warning, job.output_warning, job.checkout_warning, job.coverage_warning].filter(Boolean);
+  const warnings = [job.decision_warning, job.context_warning, job.output_warning, job.reviewer_warning, job.checkout_warning, job.coverage_warning].filter(Boolean);
   const warning = warnings.length ? `## Warning\n\n${warnings.join("\n\n")}\n\n` : "";
   const body = error
     ? `${warning}## Error\n\n${error}\n${parsedOutput ? `\n## Review output (not applied)\n\n${reviewBody}` : ""}`
@@ -3255,7 +3506,7 @@ function artifactMarkdown(job, session, parsedOutput, invocation, status = "comp
 - Completed: ${new Date().toISOString()}
 - Requested model: ${job.model ?? `${label()} default`}
 - Effort: ${job.effort}
-- ${backend.versionLabel}: ${invocation?.reviewerVersion ?? "unknown"}
+${backend.speeds ? `- Speed: ${job.speed ?? `${label()} default`}\n` : ""}- ${backend.versionLabel}: ${invocation?.reviewerVersion ?? "unknown"}
 ${extraLines.map((line) => `${line}\n`).join("")}${contextMetadata(job)}- Structured output: ${parsedOutput?.degraded ? "degraded/fallback" : "validated"}
 
 ## Resolved scope
@@ -3534,6 +3785,7 @@ async function executeJob(root, job) {
           ? `${label()}'s result does not match the review schema (${idList(parsedOutput.schemaErrors)}), so it is shown as written and no findings were recorded.`
           : `${label()} did not return a structured review, so its output is shown as written and no findings were recorded.`;
       }
+      if (parsedOutput.notices.length) job.reviewer_warning = `${label()} reported, and carried on: ${parsedOutput.notices.join(" ")}`;
       if (parsedOutput.structured) parsedOutput.structured = normalizeStructured(parsedOutput.structured, job, session);
       const coverage = job.checklist_file ? checkCoverage(parsedOutput.structured, job.checklist_file.items) : null;
       if (coverage && parsedOutput.structured) parsedOutput.structured.coverage = coverage;
@@ -3722,6 +3974,7 @@ function coverageLines(job) {
 function renderJob(root, job, includeResult = false) {
   const lines = [
     `${label()} review job: ${job.id}`,
+    `Model: ${job.model ?? `${label()} default`}${job.model && backend.effortInModel ? "" : `, effort ${job.effort}`}${job.speed ? `, speed ${job.speed}` : ""}`,
     `Status: ${job.status}`,
     `Repository: ${job.repo_root}`,
     `Scope: ${job.scope?.kind ?? "unknown"}`,
@@ -3764,6 +4017,7 @@ function renderJob(root, job, includeResult = false) {
   if (job.decision_warning) lines.push(`Warning: ${job.decision_warning}`);
   if (job.context_warning) lines.push(`Warning: ${job.context_warning}`);
   if (job.output_warning) lines.push(`Warning: ${job.output_warning}`);
+  if (job.reviewer_warning) lines.push(`Warning: ${job.reviewer_warning}`);
   if (job.checkout_warning) lines.push(`Warning: ${job.checkout_warning}`);
   if (job.coverage_warning) lines.push(`Warning: ${job.coverage_warning}`);
   if (job.error) lines.push(`Error: ${job.error}`);
@@ -3782,7 +4036,8 @@ async function startBackground(root, job) {
   const pending = await withStateLock(root, () => readJson(jobPath(root, job.id)));
   if (pending?.status !== "queued") return pending ?? job;
   const logDescriptor = fs.openSync(job.log, "a");
-  const child = spawn(process.execPath, [SCRIPT_PATH, backend.name, "__run-job", job.id, "--dir", job.repo_root], {
+  const lane = backend.lane ? ["--lane", backend.lane] : [];
+  const child = spawn(process.execPath, [SCRIPT_PATH, backend.name, "__run-job", job.id, "--dir", job.repo_root, ...lane], {
     cwd: job.repo_root,
     detached: true,
     stdio: ["ignore", logDescriptor, logDescriptor],
@@ -4161,6 +4416,191 @@ async function cancelJob(root, selected) {
   return describeSettled(await reconcileJob(root, current, { cancelled: true, note }));
 }
 
+// The words of a line that names no reviewer, read without a reviewer's own
+// options, which are only checked once one is chosen.
+function peekLine(reviewers, argv) {
+  const valued = new Set([
+    "--dir", "--focus-file", "--rubric-file", "--checklist-file", "--resume-session", "--model", "--effort", "--speed",
+    "--capability", "--timeout-minutes", "--older-than", "--wait-minutes",
+    ...Object.values(reviewers).flatMap((reviewer) => Object.keys(reviewer.extraOptions ?? {}))
+  ]);
+  const words = [];
+  const flags = new Set();
+  let dir = null;
+  for (let index = 0; index < argv.length && argv[index] !== "--"; index += 1) {
+    const argument = argv[index];
+    if (valued.has(argument)) {
+      if (argument === "--dir") dir = argv[index + 1] ?? null;
+      flags.add(argument);
+      index += 1;
+    } else if (argument.startsWith("-")) flags.add(argument);
+    else words.push(argument);
+  }
+  return { words, flags, dir: path.resolve(dir ?? process.cwd()) };
+}
+
+// A line that names no reviewer: config needs none, a job ID names its own,
+// and a review runs every reviewer the nearest .cross-review.json lists.
+// Returns true once handled, a reviewer to run, or null for the default.
+async function routeWithoutReviewer(reviewers, argv) {
+  const { words, flags, dir } = peekLine(reviewers, argv);
+  const [command, argument] = words;
+  if (command === "config") {
+    parseArguments(argv, Object.values(reviewers)[0]);
+    process.stdout.write(`${configReport(dir, reviewers)}\n`);
+    return true;
+  }
+  if (["status", "result", "cite", "cancel"].includes(command) && JOB_ID.test(argument ?? "")) {
+    const repoRoot = resolveRepository(dir);
+    const owner = findJobOwner(repoRoot, reviewers, argument);
+    if (!owner) throw new Error(`No review job ${argument} in ${repoRoot}.`);
+    return owner;
+  }
+  const reviewing = command === undefined || command === "again" || command === "new" || command === "reset" || SCOPES.has(command) || !ACTIONS.has(command);
+  if (!reviewing) return null;
+  const { review } = readConfig(dir, reviewers, os.homedir(), ["review"]);
+  if (!review?.entries.length) return null;
+  await reviewWithEach(review, reviewers, argv, flags, command === "reset");
+  return true;
+}
+
+// The user's decisions name findings from different reviewers' ledgers, so
+// each reviewer gets only those on findings its active session holds, along
+// with the rest of the focus; a decision no listed reviewer holds fails here.
+// Returns each entry's command line, or null when there is nothing to route.
+function decisionsByReviewer(review, reviewers, argv, parsed, permissive) {
+  const separator = argv.indexOf("--");
+  const head = separator >= 0 ? argv.slice(0, separator) : argv;
+  const text = separator >= 0 ? argv.slice(separator + 1).join(" ") : "";
+  const decisions = parseDecisions(text);
+  // Focus before -- joins the text after it in one line, which would hide
+  // where a decision starts, so with decisions the whole focus follows --.
+  const before = parseArguments(head, permissive).focus;
+  const shaped = (value) => parseDecisions(value).length > 0 || unreadDecisions(value).length > 0;
+  // A decision can also span the two, as in "again defer -- F-1a2b3c".
+  if (shaped(before) || (before && (decisions.length || shaped(parsed.focus)))) {
+    throw new Error("Put the decisions, and the rest of the focus with them, after --, so that each listed reviewer can be given its own.");
+  }
+  if (!decisions.length) return null;
+  if (parsed.forceNew) throw new Error("A new session has no findings yet, so new takes no decisions, and nothing was started.");
+  const { dir } = peekLine(reviewers, head);
+  const repoRoot = resolveRepository(dir);
+  const branch = currentBranchIdentity(repoRoot);
+  const ledgers = review.entries.map((entry) => {
+    refuseLinkedLane(repoRoot, reviewers[entry.agent], laneFor(entry.model));
+    const [session] = activeSessionsIn(laneRoot(repoRoot, reviewers[entry.agent], laneFor(entry.model)), branch)
+      .sort((left, right) => String(right.created_at).localeCompare(String(left.created_at)));
+    return session?.ledger ?? null;
+  });
+  const owns = (ledger, id) => Boolean(ledger?.findings?.[resolveFindingId(ledger, id)]);
+  const ids = [...new Set(decisions.map((decision) => decision.id))];
+  const unknown = ids.filter((id) => !ledgers.some((ledger) => owns(ledger, id)));
+  if (unknown.length) {
+    throw new Error(`No reviewer listed in ${review.file} has an active session on ${branch} with ${unknown.join(", ")}, so nothing was started.`);
+  }
+  // Each ledger picks its own ids, so two reviewers can hold the same one.
+  for (const id of ids) {
+    const holders = review.entries.filter((_, index) => owns(ledgers[index], id));
+    if (holders.length > 1) {
+      throw new Error(`${holders.map(formatEntry).join(" and ")} each have a finding ${id}, so nothing was started. Name the reviewer, with its --model, to decide on it.`);
+    }
+  }
+  return ledgers.map((ledger) => {
+    const kept = keepDecisions(text, (id) => owns(ledger, id));
+    // Each reviewer must record exactly its own decisions, with their reasons;
+    // a reason without a colon may gain or lose the period that ended it,
+    // since it runs up to the next decision.
+    const comparable = (list) => JSON.stringify(list.map((decision) => ({ ...decision, text: decision.text.replace(/[.\s]+$/, "") })));
+    const expected = decisions.filter((decision) => owns(ledger, decision.id));
+    if (comparable(parseDecisions(kept)) !== comparable(expected)) {
+      throw new Error("These decisions could not be divided among the listed reviewers as written, so nothing was started. Put each on its own line, or name the reviewer for each.");
+    }
+    return [...head, "--", kept];
+  });
+}
+
+// The focus with each decision kept only for the findings that keep() accepts.
+// A decision whose findings are all kept stays as written.
+export function keepDecisions(text, keep) {
+  const source = String(text);
+  let output = "";
+  let position = 0;
+  let afterDecision = false;
+  for (const match of source.matchAll(DECISION_PATTERN)) {
+    const between = source.slice(position, match.index);
+    output += between;
+    if (between.trim()) afterDecision = false;
+    const [whole, verb, ids, separatedReason, plainReason] = match;
+    let end = match.index + whole.length;
+    const lead = /^[.;\n]/.test(whole) ? whole[0] : "";
+    const named = [...ids.matchAll(FINDING_IDS)].map(([id]) => canonicalId(id));
+    const kept = named.filter(keep);
+    if (kept.length === named.length) {
+      output += whole;
+      afterDecision = true;
+    } else if (kept.length) {
+      // A reason after a colon runs to the line's end, and one without stops
+      // at the next decision, so it keeps the form it was written in.
+      const separated = separatedReason !== undefined;
+      const reason = (separated ? separatedReason : plainReason ?? "").trim();
+      const [, space, marker = ""] = /^[.;\n]?(\s*)((?:[-*+]|\d+[.)])[ \t]+)?/.exec(whole);
+      output += `${lead}${space}${marker}${verb} ${kept.join(", ")}${reason ? `${separated ? ":" : ""} ${reason}` : ""}`;
+      afterDecision = true;
+    } else {
+      // A line break stays as the boundary it was. After a kept decision, a
+      // semicolon takes this one's place, since it ends a reason of either
+      // form, as a period does not. After free text, the separator stays. The
+      // period that ended this decision goes with it.
+      const broken = /^\s*\n/.test(whole.slice(lead ? 1 : 0));
+      if (lead === "\n") output += lead;
+      else if (afterDecision) output += broken ? "\n" : ";";
+      else output += `${lead}${broken ? "\n" : ""}`;
+      if (source[end] === ".") end += 1;
+    }
+    position = end;
+  }
+  return `${output}${source.slice(position)}`.trim();
+}
+
+// Each listed reviewer runs as its own command line, as if named, so each keeps
+// its own sessions; a review starts in the background so all of them run at once.
+async function reviewWithEach(review, reviewers, argv, flags, reset) {
+  const chosen = ["--model", "--effort", "--speed", "--allow-self", "--resume-session", "--wait"].filter((flag) => flags.has(flag));
+  if (chosen.length) {
+    throw new Error(`${chosen.join(" and ")} ${chosen.length === 1 ? "applies" : "apply"} to one reviewer, and this line names none, so it would run every reviewer ${review.file} lists. Name a reviewer to use ${chosen.length === 1 ? "it" : "them"}.`);
+  }
+  // A mistyped command or option fails once here, not once per reviewer. An
+  // option only some reviewers take is left for each to accept or refuse.
+  const all = Object.values(reviewers);
+  const permissive = { ...all[0], capabilities: CAPABILITIES, extraOptions: Object.assign({}, ...all.map((reviewer) => reviewer.extraOptions ?? {})) };
+  const parsed = parseArguments(argv, permissive);
+  const lines = decisionsByReviewer(review, reviewers, argv, parsed, permissive);
+  const host = detectHost();
+  const sections = [`Reviewers from ${review.file}:`];
+  let failed = 0;
+  for (const [index, entry] of review.entries.entries()) {
+    const settings = reset
+      ? (entry.model ? ["--model", entry.model] : [])
+      : [
+        ...["model", "effort", "speed"].flatMap((key) => (entry[key] ? [`--${key}`, entry[key]] : [])),
+        // Listing the agent that runs this is choosing a fresh conversation with it.
+        ...(entry.agent === host ? ["--allow-self"] : []),
+        "--background"
+      ];
+    const child = spawnSync(process.execPath, [SCRIPT_PATH, entry.agent, ...settings, ...(lines?.[index] ?? argv)], {
+      encoding: "utf8",
+      env: process.env,
+      maxBuffer: MAX_OUTPUT_BYTES
+    });
+    const output = [child.stdout, child.stderr, child.error?.message].map((text) => String(text ?? "").trim()).filter(Boolean);
+    if (child.status !== 0) failed += 1;
+    sections.push("", `== ${formatEntry(entry)}`, ...(output.length ? output : [`Exited with status ${child.status}.`]));
+  }
+  if (!reset) sections.push("", "Wait for each job with result <job-id> --wait; a job ID needs no reviewer named.");
+  process.stdout.write(`${sections.join("\n")}\n`);
+  if (failed) process.exitCode = 1;
+}
+
 export async function main(reviewers, scriptPath, argv = process.argv.slice(2)) {
   for (const reviewer of Object.values(reviewers)) validateBackend(reviewer);
   artifactDirectories = Object.values(reviewers).map((reviewer) => reviewer.artifactDirectory);
@@ -4171,7 +4611,19 @@ export async function main(reviewers, scriptPath, argv = process.argv.slice(2)) 
     process.stdout.write(`${usage(reviewers)}\n`);
     return;
   }
-  const selected = selectReviewer(reviewers, argv);
+  let selected = selectReviewer(reviewers, argv, process.env, { fallback: false });
+  // Undefined until known: a job ID or --model decides it below.
+  let lane;
+  if (!selected.reviewer) {
+    const routed = await routeWithoutReviewer(reviewers, argv);
+    if (routed === true) return;
+    if (routed) {
+      selected = { reviewer: routed.reviewer, argv };
+      lane = routed.lane;
+    } else {
+      selected = selectReviewer(reviewers, argv);
+    }
+  }
   backend = selected.reviewer;
   if (selected.argv[0] === "__run-job") {
     refuseNestedReview();
@@ -4179,12 +4631,24 @@ export async function main(reviewers, scriptPath, argv = process.argv.slice(2)) 
     const id = selected.argv[1];
     const dirIndex = selected.argv.indexOf("--dir");
     if (!id || dirIndex < 0 || !selected.argv[dirIndex + 1]) throw new Error("Invalid internal job invocation.");
-    return runInternalJob(id, resolveRepository(selected.argv[dirIndex + 1]));
+    const repoRoot = resolveRepository(selected.argv[dirIndex + 1]);
+    const laneIndex = selected.argv.indexOf("--lane");
+    if (laneIndex >= 0) {
+      const named = selected.argv[laneIndex + 1] ?? "";
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(named)) throw new Error("Invalid internal job invocation.");
+      refuseLinkedLane(repoRoot, selected.reviewer, named);
+      backend = inLane(selected.reviewer, named);
+    }
+    return runInternalJob(id, repoRoot);
   }
 
   const parsed = parseArguments(selected.argv);
   if (parsed.action === "help") {
     process.stdout.write(`${usage(reviewers)}\n`);
+    return;
+  }
+  if (parsed.action === "config") {
+    process.stdout.write(`${configReport(parsed.options.dir, reviewers)}\n`);
     return;
   }
   if (!CONTROL_ACTIONS.includes(parsed.action)) {
@@ -4200,14 +4664,29 @@ export async function main(reviewers, scriptPath, argv = process.argv.slice(2)) 
     checklistFile: parsed.options.checklistFile ? readChecklistFile(parsed.options.checklistFile) : null
   };
   const repoRoot = resolveRepository(parsed.options.dir);
+
+  // Without --model, prune covers every model.
+  if (parsed.action === "prune") {
+    const reports = [];
+    for (const candidate of parsed.options.model ? [laneFor(parsed.options.model)] : lanesOf(repoRoot, selected.reviewer)) {
+      backend = inLane(selected.reviewer, candidate);
+      reports.push(await pruneState(artifactRoot(repoRoot), parsed.options.olderThanDays ?? DEFAULT_PRUNE_DAYS));
+    }
+    process.stdout.write(`${reports.join("\n")}\n`);
+    return;
+  }
+  // A job ID or a session ID names its own model's directory.
+  if (lane === undefined && parsed.jobId && JOB_ID.test(parsed.jobId)) {
+    lane = lanesOf(repoRoot, selected.reviewer).find((candidate) => fs.existsSync(path.join(laneRoot(repoRoot, selected.reviewer, candidate), "jobs", `${parsed.jobId}.json`)));
+  }
+  if (lane === undefined && parsed.options.resumeSessionId) lane = laneHoldingSession(repoRoot, selected.reviewer, parsed.options.resumeSessionId);
+  if (lane === undefined) lane = laneFor(parsed.options.model);
+  refuseLinkedLane(repoRoot, selected.reviewer, lane);
+  backend = inLane(selected.reviewer, lane);
   // Only a review creates the artifact directory and its exclude entry, so a
   // control command in a repository never reviewed leaves nothing behind.
   const root = CONTROL_ACTIONS.includes(parsed.action) ? artifactRoot(repoRoot) : ensureArtifactRoot(repoRoot);
 
-  if (parsed.action === "prune") {
-    process.stdout.write(`${await pruneState(root, parsed.options.olderThanDays ?? DEFAULT_PRUNE_DAYS)}\n`);
-    return;
-  }
   if (parsed.action === "reset") {
     process.stdout.write(`${await resetSession(root, repoRoot)}\n`);
     return;

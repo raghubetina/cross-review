@@ -1,7 +1,7 @@
 ---
 name: cross-research
 description: Put one research question, or one problem to brainstorm, to several other coding agents at once (Codex, Claude, Antigravity), each searching with its own tools in its own persistent conversation, then check every quote they cite against its source. Use when the user wants research from more than one agent or model, a second opinion on a factual or design question, or a wide pool of differing ideas before choosing one. Do not use for a code review, which is cross-review, or when the user asks only you to research.
-argument-hint: "[research|brainstorm|again|status|result|check|cancel|list|prune] [--with codex,claude,agy] [--question-file <path>] [--lens <text>] [--ideas <n>] [--mode research|brainstorm] [--share] [-- question]"
+argument-hint: "[research|brainstorm|again|status|result|check|cancel|list|prune|config] [--with codex,claude,agy] [--question-file <path>] [--lens <text>] [--ideas <n>] [--mode research|brainstorm] [--share] [-- question]"
 allowed-tools: Bash(node *)
 ---
 
@@ -28,8 +28,9 @@ node "$SKILL_DIR/scripts/cross-research.mjs" again JOB_ID -- "pursue I-1a2b3c"
 
 - `research` starts a thread on a question, and `brainstorm` one that collects ideas. Each seat is one researcher with its own conversation. A round runs in the background and prints a job ID and a thread ID. Pass the job ID, and the same `--dir`, to every later command for it.
 - Write the question for someone who cannot see this conversation: what is being decided, what is already known or ruled out, and the versions and constraints that matter. State the problem, not the answer you favor. Preserve the user's wording. Put a long brief in a file and pass `--question-file`.
-- Without `--with`, every other agent takes part except `agy`. Name researchers with `--with codex,claude`; a name may repeat for more seats. Use `agy` only when the user names it. It stays off until the user opts in, so if the runtime says that, relay its message and stop; never set the opt-in yourself.
-- Read [references/interface.md](references/interface.md) before using `--lens`, `--no-lens`, `--share`, `--mode`, `--model`, `--effort`, or `--capability`, or when a command's mapping is unclear.
+- Without `--with`, the researchers the nearest `.cross-review.json` lists take part, or else every other agent except `agy`. Name researchers with `--with codex,claude`; a name may repeat for more seats. Use `agy` only when the user names it, here or in that file. It stays off until the user opts in, so if the runtime says that, relay its message and stop; never set the opt-in yourself.
+- When the user says which researchers, models, efforts, or speeds to use from now on, save them in `.cross-review.json` at the repository root, or in `~` for every repository, as the interface reference shows. Run `config` to check it, and leave the file uncommitted unless the user asks.
+- Read [references/interface.md](references/interface.md) before using `--lens`, `--no-lens`, `--share`, `--mode`, `--model`, `--effort`, `--speed`, or `--capability`, or when a command's mapping is unclear.
 
 ## Do your own work before you read theirs
 

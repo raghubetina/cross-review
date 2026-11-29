@@ -120,7 +120,14 @@ if (suppliedSchema?.properties?.findings?.items?.required?.includes("checklist_i
 if (suppliedSchema?.required?.includes("verdicts")) structured.verdicts ??= [];
 omitField("FAKE_CODEX", structured);
 const text = JSON.stringify(structured);
+// Real Codex reports a service tier its model does not offer, and carries on without it.
+const tier = args.find((argument) => argument.startsWith("service_tier="))?.slice("service_tier=".length);
+const offered = process.env.FAKE_CODEX_TIERS?.split(",");
+const tierNotice = tier && offered && !offered.includes(JSON.parse(tier))
+  ? [{ type: "item.completed", item: { id: "item_e", type: "error", message: `Configured service tier \`${JSON.parse(tier)}\` is not advertised as supported for model \`${model}\` and will be omitted from requests.` } }]
+  : [];
 const events = [
+  ...tierNotice,
   { type: "item.completed", item: { id: "item_0", type: "agent_message", text } },
   { type: "turn.completed", usage: { input_tokens: 100, cached_input_tokens: 20, output_tokens: 30, reasoning_output_tokens: 5 } }
 ];

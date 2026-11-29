@@ -41,8 +41,12 @@ CLI would read as an option. Any other record is treated as absent.
 
 ## Researchers
 
-Without `--with`, every researcher other than the agent the runtime runs inside takes part, because that agent does
-its own research in its own conversation. `agy` is left out unless named, and runs only after the user opts in by
+Without `--with`, the researchers that the `research` list of the nearest `.cross-review.json` names take part, each
+with its entry's model, effort, and speed, and the job prints `Seats from:` with that file. The file, how the runtime
+finds it, and its format are described in cross-review's interface reference, under Choosing reviewers in a file;
+research entries may repeat an agent or a model, since every entry is a seat. Without such a list, every researcher
+other than the agent the runtime runs inside takes part, because that agent does its own research in its own
+conversation. `agy` is left out unless named, and runs only after the user opts in by
 setting `CROSS_REVIEW_AGY_AUTH=login`; until then the runtime refuses and says so, and the choice is the user's.
 
 `--with codex,claude` names the seats. A name may repeat, as in `--with codex,codex`, for more seats of one kind,
@@ -60,6 +64,10 @@ Each seat's options:
 - `--effort <level>` sets every seat, and `--effort codex=high` one kind. Without it each researcher uses its default:
   `max` for Codex and Claude, `medium` for `agy`. A level one kind lacks is an error that names the kind.
 - `--model codex=<model>` sets one kind's model. A bare `--model <model>` works when the round has one kind.
+- `--speed codex=fast` sets one kind's speed, and a bare `--speed <speed>` every seat that has speeds: Codex's
+  `regular`, `fast`, and `ultrafast` service tiers, as cross-review's `--speed` describes. Claude and `agy` have none.
+- What the command line sets wins over an entry in `.cross-review.json`. `cross-research.mjs config` prints the lists
+  that apply and the files they came from.
 - `--capability full|workspace|read-only` is described below. `agy` is always `read-only`.
 - `--timeout-minutes <n>` stops each researcher after that long. There is no deadline otherwise.
 

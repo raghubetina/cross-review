@@ -17,20 +17,20 @@ Resolve `SKILL_DIR` to the absolute directory containing this `SKILL.md`, then r
 node "$SKILL_DIR/scripts/cross-review.mjs" <reviewer> <arguments>
 ```
 
-`<reviewer>` comes first and is `codex`, `claude`, or `agy`: use the one the user names. If they name none, omit it: the runtime runs each reviewer the nearest `.cross-review.json` lists, or else the only other reviewer, leaving out `agy`, and otherwise fails so that you can ask the user. The runtime refuses a review by your own agent unless the user asks for one and you pass `--allow-self`; listing it in the file counts as asking.
+`<reviewer>` comes first and is `codex`, `claude`, or `agy`: use the one the user names. If they name none, omit it and pass `--host-model` with your exact model ID if you know it: the runtime runs each reviewer the nearest `.cross-review.json` lists, except one on your model, or else the only other reviewer, leaving out `agy`, and otherwise fails so that you can ask the user. The runtime refuses a review by your own agent unless the user asks for one and you pass `--allow-self`; listing it in the file counts as asking.
 
 Use `agy` only when the user names it, here or in that file. It stays off until the user opts in, so if the runtime says that, relay its message and stop; never set the opt-in yourself.
 
 Translate the user's natural request, or any slash-command arguments, into the runtime interface. Preserve custom focus and follow-up feedback exactly. When the user points to a file of focus text, such as a repository's review checklist, pass it with `--focus-file <path>` instead of pasting it; a relative path resolves against the current directory. Read [references/interface.md](references/interface.md) when scope or command mapping is unclear, and before using `--resume-session`, `--rubric-file`, or `--checklist-file`. A `--background` review prints its job ID; pass that ID, and the same `--dir`, to every later `status`, `result`, `cite`, and `cancel` for it. A job ID needs no reviewer named.
 
-When the user says which agents, models, efforts, or speeds to use from now on, save them in `.cross-review.json` at the repository root, or in `~` for every repository; the interface reference has the format. Run `config` to check it, and leave the file uncommitted unless the user asks. For one request only, pass `--model`, `--effort`, or `--speed` (Codex: `regular`, `fast`, `ultrafast`). Each model keeps its own sessions, so repeat a reviewer's `--model` on each call.
+When the user says which agents, models, efforts, or speeds to use from now on, save them in `.cross-review.json` at the repository root, or in `~` for every repository; the interface reference has the format. Run `config` to check it, and leave the file uncommitted unless the user asks. For one request only, pass `--model`, `--effort`, or `--speed`. Each model keeps its own sessions, so repeat a reviewer's `--model` on each call.
 
 ```bash
 node "$SKILL_DIR/scripts/cross-review.mjs" codex --background
 node "$SKILL_DIR/scripts/cross-review.mjs" claude branch main --background -- "Focus on tenant isolation"
 node "$SKILL_DIR/scripts/cross-review.mjs" agy range main..HEAD --background --focus-file docs/review-focus.md
 node "$SKILL_DIR/scripts/cross-review.mjs" codex again --background -- "reject F-1a2b3c: it is public API"
-node "$SKILL_DIR/scripts/cross-review.mjs" branch main --background
+node "$SKILL_DIR/scripts/cross-review.mjs" branch main --background --host-model "YOUR_MODEL_ID"
 node "$SKILL_DIR/scripts/cross-review.mjs" result JOB_ID --wait
 ```
 
@@ -47,8 +47,8 @@ node "$SKILL_DIR/scripts/cross-review.mjs" result JOB_ID --wait
    - false positive: the location exists at the reviewed revision but does not contain the claimed code.
    - unverifiable: `cite` could not resolve the location, or the working tree changed since the review.
 3. Relay the findings with your classification and one line of reasoning each, keeping the reviewer's ids so the
-   user can decide with `reject F-...`, `accept F-...`, `defer F-...`, or `reopen F-...`; then relay the reviewer's
-   next steps, residual risk, and any `Omitted for safety:` or `Warning:` line verbatim.
+   user can decide on each; then relay the reviewer's next steps, residual risk, and any `Omitted for safety:` or
+   `Warning:` line verbatim.
 4. You may have written the code under review. Default to treating a finding as valid unless the cited lines show
    otherwise; do not argue from memory of intent.
 
@@ -64,9 +64,9 @@ node "$SKILL_DIR/scripts/cross-review.mjs" result JOB_ID --wait
 
 ## Running a review
 
-- The runtime defaults to `working` scope, `--capability full`, and each reviewer's default effort; pass none of
-  them unless asked. Pass `--capability read-only` when the user says the repository is untrusted. Leave the model
-  unset unless the user requests one. `agy` is always read-only, defaults to `--effort medium`, and has no `max`.
+- The runtime defaults to `working` scope, `--capability full`, and each reviewer's default model and effort;
+  pass none of them unless asked. Pass `--capability read-only` when the user says the repository is untrusted.
+  `agy` is always read-only, defaults to `--effort medium`, and has no `max`.
 - Run reviews with `--background`; the worker survives the end of the call and of the session. Use `--wait` on a
   review only when the user explicitly asks to block and the change is tiny.
 - To wait for a background review, call `result JOB_ID --wait` repeatedly until the status is terminal. Each call blocks for

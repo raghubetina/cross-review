@@ -365,6 +365,29 @@ export function formatEntry(entry) {
   return [entry.agent, ...["model", "effort", "speed"].flatMap((key) => (entry[key] ? [`--${key}`, entry[key]] : []))].join(" ");
 }
 
+// Research uses the review list unless some file sets "research", so one list
+// can serve both.
+export function researchConfig(startDirectory, reviewers, home = os.homedir()) {
+  const { research } = readConfig(startDirectory, reviewers, home, ["research"]);
+  if (research) return { ...research, list: "research" };
+  const { review } = readConfig(startDirectory, reviewers, home, ["review"]);
+  return review ? { ...review, list: "review" } : null;
+}
+
+// The agent running this already brings its own model's view, so a list from
+// the file skips an entry on that model, at whatever effort. A bracketed
+// suffix, as in Claude Code's claude-opus-5-5[1m], names a variant of the same
+// model, and agy's model names end in the effort they run at, so each name is
+// read by the rules of the agent that gave it: the host's by the host's own,
+// or by the entry's when the environment does not say which agent the host is.
+const EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max)$/;
+export function onHostModel(entry, hostModel, reviewers, host) {
+  if (!hostModel || !entry.model) return false;
+  const plain = (model) => model.replace(/\[[^\]]*\]$/, "").toLowerCase();
+  const base = (model, agent) => (reviewers[agent]?.effortInModel ? plain(model).replace(EFFORT_SUFFIX, "") : plain(model));
+  return plain(entry.model) === plain(hostModel) || base(entry.model, entry.agent) === base(hostModel, host ?? entry.agent);
+}
+
 function gitStanding(file) {
   const directory = path.dirname(file);
   if (git(directory, ["rev-parse", "--show-toplevel"], { allowFailure: true }).status !== 0) return null;
@@ -383,7 +406,9 @@ export function configReport(startDirectory, reviewers, home = os.homedir()) {
   for (const [key, what] of [["review", "Review"], ["research", "Research"]]) {
     const list = config[key];
     if (!list) {
-      lines.push(`${what}: not configured; a request that names no agent uses the default.`);
+      lines.push(key === "research" && config.review
+        ? `Research: no file sets it, so research uses the review list${config.review.entries.length ? "" : ", which is empty: a request that names no agent uses the default"}.`
+        : `${what}: not configured; a request that names no agent uses the default.`);
       continue;
     }
     files.add(list.file);
@@ -733,7 +758,7 @@ function usage(reviewers) {
   const notes = available.flatMap((reviewer) => (reviewer.usageNote ? [` ${reviewer.usageNote}`] : []));
   return `Cross Review
 
-Reviewers: ${Object.keys(reviewers).join(", ")}. Without one, a review runs every reviewer the nearest ${CONFIG_FILE} lists, or else the only reviewer other than the agent running this.${notes.join("")}
+Reviewers: ${Object.keys(reviewers).join(", ")}. Without one, a review runs every reviewer the nearest ${CONFIG_FILE} lists, except one on the --host-model, or else the only reviewer other than the agent running this.${notes.join("")}
 
 Usage:
   ${script} [working]
@@ -762,6 +787,7 @@ Options:
   --speed <speed>              ${speeds.join("; ")} (default: the reviewer's own setting)
   --capability <mode>          ${CAPABILITIES.join("|")} (default: ${DEFAULT_CAPABILITY}${restricted.join("")})
   --allow-self                 Let the agent running this review too, in a fresh conversation
+  --host-model <model>         The model of the agent running this, which a list from ${CONFIG_FILE} then skips
   --include-working            Include local changes with branch/commit/range
   --background                 Start a background review
   --wait                       Run a review in the foreground; block status/result until the job ends
@@ -790,6 +816,7 @@ export function parseArguments(argv, activeBackend = backend) {
     model: null,
     effort: activeBackend.defaultEffort,
     speed: null,
+    hostModel: null,
     capability: defaultCapabilityOf(activeBackend),
     backendOptions: Object.fromEntries(Object.values(extraOptions).map((option) => [option.key, null])),
     includeWorking: false,
@@ -843,6 +870,13 @@ export function parseArguments(argv, activeBackend = backend) {
     }
     if (argument === "--speed") {
       options.speed = takeValue(argv, index, argument);
+      index += 1;
+      continue;
+    }
+    // Accepted on any line, so that the host can always pass it; only a list
+    // from the file uses it.
+    if (argument === "--host-model") {
+      options.hostModel = takeValue(argv, index, argument);
       index += 1;
       continue;
     }
@@ -911,8 +945,10 @@ export function parseArguments(argv, activeBackend = backend) {
   if (options.speed !== null && !activeBackend.speeds.includes(options.speed)) {
     throw new Error(`Unsupported speed "${options.speed}". Use ${activeBackend.speeds.join(", ")}.`);
   }
-  if (options.model !== null && !MODEL_NAME.test(options.model)) {
-    throw new Error(`--model ${options.model} is not a model name: it must start with a letter or digit and hold no spaces.`);
+  for (const [option, model] of [["--model", options.model], ["--host-model", options.hostModel]]) {
+    if (model !== null && !MODEL_NAME.test(model)) {
+      throw new Error(`${option} ${model} is not a model name: it must start with a letter or digit and hold no spaces.`);
+    }
   }
   if (
     options.timeoutMinutes !== null &&
@@ -4421,7 +4457,7 @@ async function cancelJob(root, selected) {
 function peekLine(reviewers, argv) {
   const valued = new Set([
     "--dir", "--focus-file", "--rubric-file", "--checklist-file", "--resume-session", "--model", "--effort", "--speed",
-    "--capability", "--timeout-minutes", "--older-than", "--wait-minutes",
+    "--host-model", "--capability", "--timeout-minutes", "--older-than", "--wait-minutes",
     ...Object.values(reviewers).flatMap((reviewer) => Object.keys(reviewer.extraOptions ?? {}))
   ]);
   const words = [];
@@ -4466,9 +4502,10 @@ async function routeWithoutReviewer(reviewers, argv) {
 
 // The user's decisions name findings from different reviewers' ledgers, so
 // each reviewer gets only those on findings its active session holds, along
-// with the rest of the focus; a decision no listed reviewer holds fails here.
-// Returns each entry's command line, or null when there is nothing to route.
-function decisionsByReviewer(review, reviewers, argv, parsed, permissive) {
+// with the rest of the focus; a decision no listed reviewer holds, or one that
+// a skipped reviewer holds, fails here. Returns each entry's command line, or
+// null when there is nothing to route.
+function decisionsByReviewer(review, reviewers, argv, parsed, permissive, skipped) {
   const separator = argv.indexOf("--");
   const head = separator >= 0 ? argv.slice(0, separator) : argv;
   const text = separator >= 0 ? argv.slice(separator + 1).join(" ") : "";
@@ -4503,6 +4540,11 @@ function decisionsByReviewer(review, reviewers, argv, parsed, permissive) {
     const holders = review.entries.filter((_, index) => owns(ledgers[index], id));
     if (holders.length > 1) {
       throw new Error(`${holders.map(formatEntry).join(" and ")} each have a finding ${id}, so nothing was started. Name the reviewer, with its --model, to decide on it.`);
+    }
+    const holder = review.entries.findIndex((_, index) => owns(ledgers[index], id));
+    if (skipped[holder]) {
+      const self = review.entries[holder].agent === detectHost() ? " and --allow-self" : "";
+      throw new Error(`${formatEntry(review.entries[holder])} has the finding ${id}, but it runs the --host-model, so this line skips it and nothing was started. Name that reviewer, with its --model${self}, to decide on it.`);
     }
   }
   return ledgers.map((ledger) => {
@@ -4574,11 +4616,22 @@ async function reviewWithEach(review, reviewers, argv, flags, reset) {
   const all = Object.values(reviewers);
   const permissive = { ...all[0], capabilities: CAPABILITIES, extraOptions: Object.assign({}, ...all.map((reviewer) => reviewer.extraOptions ?? {})) };
   const parsed = parseArguments(argv, permissive);
-  const lines = decisionsByReviewer(review, reviewers, argv, parsed, permissive);
+  // A reset still reaches every listed reviewer, so none keeps a session that
+  // a later host on another model would continue.
   const host = detectHost();
+  const skipped = review.entries.map((entry) => !reset && onHostModel(entry, parsed.options.hostModel, reviewers, host));
+  if (skipped.every(Boolean)) {
+    const self = review.entries.some((entry) => entry.agent === host) ? ", with --allow-self for the agent running this," : "";
+    throw new Error(`Every reviewer ${review.file} lists runs ${parsed.options.hostModel}, the model of the agent running this, so none was started. Name a reviewer${self} to run one anyway.`);
+  }
+  const lines = decisionsByReviewer(review, reviewers, argv, parsed, permissive, skipped);
   const sections = [`Reviewers from ${review.file}:`];
   let failed = 0;
   for (const [index, entry] of review.entries.entries()) {
+    if (skipped[index]) {
+      sections.push("", `== ${formatEntry(entry)}`, "Skipped, since the agent running this review uses this model.");
+      continue;
+    }
     const settings = reset
       ? (entry.model ? ["--model", entry.model] : [])
       : [

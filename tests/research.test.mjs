@@ -1023,6 +1023,11 @@ test("a prompt fences everything it quotes and names what a later round adds", (
   assert.ok(hostile.includes("<b>bold<") && hostile.endsWith("\n</other_researchers>"));
   assert.match(first, /id: null\. responds_to: null\. stance: "independent"\./);
   assert.ok(!first.includes("This is round"));
+  assert.match(first, /Attribute a decision to the owner only when the source supports it/);
+  assert.match(first, /A direct owner statement can establish a requirement/);
+  assert.match(first, /unless the user explicitly authorized reading them/);
+  assert.ok(first.includes("clearly identifiable source code such as app/models/token.rb. If unsure, leave the file closed."));
+  assert.doesNotMatch(first, /the user's own question/);
 
   const later = buildPrompt({
     ...base,
@@ -1054,6 +1059,11 @@ test("a prompt fences everything it quotes and names what a later round adds", (
   assert.ok(!plain.includes("<lens>") && !plain.includes("pushing your lens"));
   const more = buildPrompt({ ...base, mode: "brainstorm", round: 2, resumed: true, pool: [{ id: "I-dddddd", seat: "codex", own: false, disposition: "pursued", title: "Cache", description: "Keep it." }] });
   assert.ok(more.includes("I-dddddd (codex; pursued) Cache: Keep it."));
+  for (const prompt of [later, ideas, more]) {
+    assert.doesNotMatch(prompt, /the user's own problem|The user's (request|decisions)|the user (is pursuing|has decided)/);
+    assert.match(prompt, /Attribute a decision to the owner only when the source supports it/);
+  }
+  assert.match(later, /Do not bring back a dropped idea or a rejected claim unless new evidence materially changes it/);
   assert.match(more, /Every idea must differ in kind from everything already in the pool/);
 });
 
@@ -1664,7 +1674,9 @@ test("again reads a question file, and takes decisions only from the command lin
 
   const inline = run(repo, ["again", first.thread, "--question-file", brief, "--wait", "--", `reject ${claim}: so the user says`], { log: first.log });
   assert.match(inline.stdout, new RegExp(`Decisions: ${claim} rejected \\(so the user says\\)`));
-  assert.ok(calls(first.log.codex).at(-1).input.includes("The user added:"));
+  const prompt = calls(first.log.codex).at(-1).input;
+  assert.ok(prompt.includes(`Question file ${brief}:\n\nreject ${claim}: so the file says\nDig into the second line.\n\nAdditional text:\n\nreject ${claim}: so the user says`));
+  assert.doesNotMatch(prompt, /The user added|The user's file|The user's request/);
   assert.match(run(repo, ["again", first.thread, "--question-file", path.join(repo, "missing.md")], { allowFailure: true }).stderr, /Cannot read --question-file .*: no such file\./);
 });
 

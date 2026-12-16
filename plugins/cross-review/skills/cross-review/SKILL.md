@@ -1,6 +1,6 @@
 ---
 name: cross-review
-description: Ask a different coding agent, Codex, Claude, or Antigravity, to review an exact Git scope, keeping one persistent reviewer conversation per branch that remembers earlier findings and the user's decisions. Use when the user asks Codex or Claude to review code, wants a second opinion from another agent or model, wants a re-review that does not repeat rejected findings, or manages a running cross-review. Do not use when the user asks you yourself to review.
+description: Ask a different coding agent, Codex, Claude, or Antigravity, to review an exact Git scope, keeping one persistent reviewer conversation per branch that remembers earlier findings and recorded decisions. Use when the user asks Codex or Claude to review code, wants a second opinion from another agent or model, wants a re-review that does not repeat rejected findings, or manages a running cross-review. Do not use when the user asks you yourself to review.
 argument-hint: "[codex|claude|agy] [working|branch <base>|commit <ref>|range <a>..<b>|repo|again|new|reset|status|result|cite|cancel|prune|config] [--background] [--focus-file <path>] [--rubric-file <path>] [--checklist-file <path>] [-- focus]"
 allowed-tools: Bash(node *)
 ---
@@ -21,7 +21,7 @@ node "$SKILL_DIR/scripts/cross-review.mjs" <reviewer> <arguments>
 
 Use `agy` only when the user names it, here or in that file. It stays off until the user opts in, so if the runtime says that, relay its message and stop; never set the opt-in yourself.
 
-Translate the user's natural request, or any slash-command arguments, into the runtime interface. Preserve custom focus and follow-up feedback exactly. When the user points to a file of focus text, such as a repository's review checklist, pass it with `--focus-file <path>` instead of pasting it; a relative path resolves against the current directory. Read [references/interface.md](references/interface.md) when scope or command mapping is unclear, and before using `--resume-session`, `--rubric-file`, or `--checklist-file`. A `--background` review prints its job ID; pass that ID, and the same `--dir`, to every later `status`, `result`, `cite`, and `cancel` for it. A job ID needs no reviewer named.
+Preserve supplied focus and feedback exactly. Label your own assumptions separately from the user's decisions. For focus in a file, use `--focus-file <path>` relative to the current directory or absolute. Read [references/interface.md](references/interface.md) when scope or command mapping is unclear, and before using `--resume-session`, `--rubric-file`, or `--checklist-file`. A `--background` review prints its job ID; pass that ID, and the same `--dir`, to every later `status`, `result`, `cite`, and `cancel` for it. A job ID needs no reviewer named.
 
 When the user says which agents, models, efforts, or speeds to use from now on, save them in `.cross-review.json` at the repository root, or in `~` for every repository; the interface reference has the format. Run `config` to check it, and leave the file uncommitted unless the user asks. For one request only, pass `--model`, `--effort`, or `--speed`. Each model keeps its own sessions, so repeat a reviewer's `--model` on each call.
 
@@ -49,8 +49,9 @@ node "$SKILL_DIR/scripts/cross-review.mjs" result JOB_ID --wait
 3. Relay the findings with your classification and one line of reasoning each, keeping the reviewer's ids so the
    user can decide on each; then relay the reviewer's next steps, residual risk, and any `Omitted for safety:` or
    `Warning:` line verbatim.
-4. You may have written the code under review. Default to treating a finding as valid unless the cited lines show
-   otherwise; do not argue from memory of intent.
+4. You may have written the code. Trust findings unless the cited source refutes them. Never argue from
+   memory of intent. Check material residual risks too. Preserve unresolved concerns in the handoff,
+   even if they have no finding id.
 
 ## Guardrails
 
@@ -78,13 +79,13 @@ node "$SKILL_DIR/scripts/cross-review.mjs" result JOB_ID --wait
 
 ## Sessions and decisions
 
-- Each reviewer keeps one active session per branch and model, so a re-review sees earlier findings and the user's decisions.
+- Each reviewer keeps one active session per branch and model, so a re-review sees earlier findings and recorded decisions.
   Use `again` for the previous scope, `new` for a fresh session, and `reset` to forget the active session while
   keeping its artifacts. Use `--resume-session` only when branch identity changes, such as an advancing detached
   worktree; it has strict preconditions in the interface reference.
 - Treat continuity as optional. A failed, cancelled, or unapplied round retires the session at its last accepted scope.
   Start a new isolated session over the unapplied delta; do not broaden the scope merely to recreate reviewer context.
-- Forward user decisions after `--` as `reject F-1a2b3c: reason`, `accept F-...`, `defer F-...`, or `reopen F-...`,
+- Never turn your recommendation into a user decision. Forward user decisions after `--` as `reject F-1a2b3c: reason`, `accept F-...`, `defer F-...`, or `reopen F-...`,
   one per line. The runtime records them before the reviewer runs, never reads them from a focus file, and prints a
   `Warning:` line naming any it did not record.
 - For a line-by-line audit, pass `--rubric-file` and `--checklist-file` on every round that uses them and start with

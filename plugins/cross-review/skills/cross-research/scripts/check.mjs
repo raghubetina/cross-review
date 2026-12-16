@@ -1289,17 +1289,15 @@ async function fetchBytes(address, request) {
   throw new SourceProblem("unreachable", `it redirected more than ${MAX_REDIRECTS} times`);
 }
 
-// The names a researcher is told not to open, and those the review runtime
-// keeps out of what it sends.
+// A citation supplies an untrusted path. Keep the filename filter
+// even for names a researcher might recognize as source in context.
 export function credentialName(file) {
   const name = path.basename(String(file));
   return likelySecretPath(name) || /^(?:\.env|credentials|secrets|token)/i.test(name) || /\.(?:pem|key)$/i.test(name);
 }
 
 // A file a researcher read: in the repository, which holds what it
-// downloaded too. Nothing else on the machine is opened on the word of a
-// researcher's output, and neither is a file that looks like a credential,
-// which a researcher is told not to open in the first place.
+// downloaded too. Never follow a citation outside those roots.
 function fileText(file, { repoRoot, roots }) {
   const named = path.isAbsolute(file) ? file : path.resolve(repoRoot, file);
   // Researchers sometimes append a line reference to the path.

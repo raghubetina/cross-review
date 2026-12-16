@@ -27,7 +27,7 @@ node "$SKILL_DIR/scripts/cross-research.mjs" again JOB_ID -- "pursue I-1a2b3c"
 ```
 
 - `research` starts a thread on a question, and `brainstorm` one that collects ideas. Each seat is one researcher with its own conversation. A round runs in the background and prints a job ID and a thread ID. Pass the job ID, and the same `--dir`, to every later command for it.
-- Write the question for someone who cannot see this conversation: what is being decided, what is already known or ruled out, and the versions and constraints that matter. State the problem, not the answer you favor. Preserve the user's wording. Put a long brief in a file and pass `--question-file`.
+- Preserve the user's wording. Give the problem, versions and constraints a fresh reader needs. Separate owner decisions from your assumptions. Leave the answer open. Put a long brief in a file and pass `--question-file`.
 - Without `--with`, the researchers the nearest `.cross-review.json` lists take part, or its reviewers when no file lists researchers, or else every other agent except `agy`. When you omit `--with`, pass `--host-model` with your exact model ID if you know it: a listed researcher on your model is skipped, since you research the question yourself. Name researchers with `--with codex,claude`; a name may repeat for more seats. Use `agy` only when the user names it, here or in that file. It stays off until the user opts in, so if the runtime says that, relay its message and stop; never set the opt-in yourself.
 - When the user says which researchers, models, efforts, or speeds to use from now on, save them in `.cross-review.json` at the repository root, or in `~` for every repository, as the interface reference shows. Run `config` to check it, and leave the file uncommitted unless the user asks.
 - Read [references/interface.md](references/interface.md) before using `--lens`, `--no-lens`, `--share`, `--mode`, `--model`, `--effort`, `--speed`, or `--capability`, or when a command's mapping is unclear.
@@ -47,8 +47,9 @@ Then call `result JOB_ID --wait` until the status is terminal. Each call blocks 
    - unverified: the quote was not found or its source could not be read. Try to verify it with your own tools before saying so, except a source `check` refused by rule, as a private address, a file outside the repository, or one named like a credential: never open that one, and look for another source instead.
    - inference: the researcher's own conclusion, with no source that states it.
    - contradicted: another seat, or your own research, has evidence against it. Show both sides.
-3. Weigh sources, not seats. Two seats citing the same page are one source. Agreement with no source is not evidence. One verified primary source outweighs any number of unsourced claims.
-4. Relay the answer first, then: the claims it rests on, each with its id, your classification, and who found it, your own findings included; conflicts; gaps; what each seat found that no other did; any seat that failed and why; every `Warning:` line verbatim; and the paths of cloned or downloaded artifacts worth reading.
+3. Weigh sources, not seats. Two seats citing the same page are one source. Agreement with no source is not evidence. A verified primary source outweighs unsourced claims.
+4. Relay the answer first, then: the claims it rests on, each with its id, your classification, and who found it, your own findings included; conflicts; gaps; what each seat found that no other did; any seat that failed and why; every `Warning:` line verbatim; and useful artifact paths.
+5. When handing off for implementation, carry forward material objections and what would settle them, even if only one seat raised them.
 
 To settle a conflict, run `again JOB_ID --share -- "<what to settle>"`: each seat then sees the others' claims and must confirm or contradict them with sources of its own.
 
@@ -61,7 +62,7 @@ To settle a conflict, run `again JOB_ID --share -- "<what to settle>"`: each sea
 
 ## Follow-ups
 
-- `again [ID] -- "<follow-up>"` continues a thread in each seat's own conversation. The text is the user's follow-up, preserved exactly, and may carry decisions: `accept C-...` or `reject C-...: reason` for claims. The runtime records decisions before the round and prints a `Warning:` line naming any it did not record.
+- `again [ID] -- "<follow-up>"` continues a thread in each seat's own conversation. Preserve supplied follow-ups exactly. They may include decisions: `accept C-...` or `reject C-...: reason` for claims. The runtime records decisions before the round and prints a `Warning:` line naming any it did not record.
 - `status`, `cancel`, and `list` manage jobs and threads. Run `prune` only when the user asks to clear old research.
 
 ## Guardrails

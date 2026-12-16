@@ -78,6 +78,19 @@ cross-review.mjs claude again -- The callback API is intentionally retained for 
 
 The runtime also accepts trailing focus text without `--` when unambiguous.
 
+The review request sets priorities within the resolved scope and checkout rules. It can combine a user's words,
+a coordinator's summary and an author's assumptions. Keep their sources distinct. A file of review instructions
+is trusted as instructions, so put untrusted excerpts in the material under review instead.
+
+A question about credentials alone gives no permission to open a credential file. Clearly identifiable
+source such as `app/models/token.rb` stays reviewable. Leave ambiguous files closed and respect omissions
+and redactions.
+
+In an ordinary review, a deliberate change that breaks a supported requirement can be a finding. A preference
+for a different tradeoff alone does not qualify. Name a material uncertainty and its consequence in residual
+risk if the evidence falls short. The host should check it alongside the findings. Residual risk has no finding
+id and does not enter the findings ledger.
+
 To add a file's text to the focus, such as a repository's review checklist, pass `--focus-file <path>`:
 
 ```text
@@ -310,7 +323,11 @@ results end with a checklist coverage section; see Audits.
 
 ## Decisions
 
-A decision is your verdict on a finding, written at the start of a sentence or line in the `--` focus text, after an
+A disposition records how the review treats a finding. It neither identifies who decided nor grants release
+approval. The current request appears in the focus block. When the ledger has findings, the prompt can also
+include up to ten earlier notes within a shared 4,096-byte limit.
+
+Write a decision at the start of a sentence or line in the `--` focus text, after an
 optional list marker such as `-` or `1.`, as `reject F-1a2b3c: reason`, `accept F-...`, `defer F-...`, or
 `reopen F-...`; a focus file's text is never read for decisions. An id may be in backticks, one verb may take several
 ids joined by commas or `and`, and the reason may follow a colon, a dash, or nothing. A reason runs to the next semicolon or line end, so put each decision on its own line or separate them with

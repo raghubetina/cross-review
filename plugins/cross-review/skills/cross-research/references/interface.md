@@ -26,6 +26,12 @@ defaults to the current directory. The text after `--` is the question, the prob
 `brainstorm` also accept it as plain words before any `--`. `--question-file <path>` reads it from a file, and text
 after `--` is then added to it.
 
+Questions, files and follow-ups may combine a user's words with a coordinator's summary. Keep assumptions
+separate from sourced constraints. Researchers investigate ideas marked for pursuit.
+Dropped ideas and rejected claims need material new evidence to return. A recorded decision does not
+identify who made it or authorize implementation. When work moves to implementation, include material
+objections, the circumstances in which they apply and the evidence that could settle them.
+
 The runtime keeps its records under the Git directory, in `cross-research/` (per worktree, as
 `git rev-parse --git-path cross-research` names it). `jobs/` holds one record and one log per round, and
 `threads/<thread>/` holds the thread, one directory per round with each seat's prompt, raw event stream, and result, a
@@ -94,7 +100,9 @@ In `full` and `workspace`, a researcher is told to keep everything it clones, do
 scratch directory, and to leave the checkout as it found it. Nothing compares the checkout afterwards, since the user
 usually keeps working while a round runs. In `read-only`, a researcher cannot clone or download, and cites only what
 it reads on the web and in the repository. In every mode it is told not to open files named like credentials, such
-as `.env` or `*.pem`, unless the question is about them.
+as `.env` or `*.pem`, unless the user explicitly authorizes reading them. Asking about authentication
+alone provides no such permission. Clearly identifiable source code such as `app/models/token.rb` stays in
+scope. When in doubt, leave the file closed. These instructions guide the researcher and cannot enforce access.
 
 Research reads arbitrary web pages, and a page can carry instructions aimed at an agent. In `full`, a researcher that
 followed them could do anything the user can. That is the same risk a reviewer with network access carries; pass
@@ -123,10 +131,15 @@ only when the round names no lens of its own.
 
 `check` reads every source a finished round cited and tests each quote against it, while another round runs too. A web page is fetched once and its text
 kept, and the report names the file that holds it, which a later fetch never changes; `--refresh` fetches again. A page whose text cannot be kept is
-checked all the same, with a `Warning:` line, and so is a round whose check record cannot be saved. A file is read only if its real path lies in the repository and it is
-not named like a credential file, by the same names a researcher is told to leave alone: `.env*`, `*.pem`, `*.key`,
-`credentials*`, `secrets*`, and `token*`. It is read through one open descriptor checked to be the file approved, so a
-path swapped meanwhile is not followed. A PDF is read with `pdftotext` when that is installed. A GitHub file page is
+checked all the same, with a `Warning:` line, and so is a round whose check record cannot be saved.
+
+A researcher can recognize source code in context. The host checking a returned citation has only an
+untrusted path. Both the automatic check and the host verifying quotes skip names matching `.env*`, `*.pem`,
+`*.key`, `credentials*`, `secrets*` or `token*`, even for source such as `app/models/token.rb`. Look for a
+different source or mark the quote unverified.
+
+For files that pass the filter, `check` verifies the real path is inside the repository. It reads through
+one open descriptor checked to be the file approved, so a path swapped meanwhile is not followed. A PDF is read with `pdftotext` when that is installed. A GitHub file page is
 fetched as the raw file. HTML is parsed by the rules browsers follow, with the copy of parse5 in `scripts/vendor/`,
 so an end tag a page leaves out, markup spelled inside a script, and an inline SVG end where they end on screen. A
 comment inside a word joins it, the content of a script, a style, a template, or an SVG is hidden, a MathML formula

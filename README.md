@@ -133,6 +133,12 @@ Every review returns a verdict, a terse summary, findings, next steps, and resid
 
 ## Focus
 
+A review request can combine your instructions with a summary from your coding agent. The reviewer follows the
+requested focus and checks the evidence for claims about what you decided. A deliberate limit that breaks a
+documented requirement can still be a finding. If the evidence only supports a material uncertainty, look for
+it under residual risk. Only findings get ids. A recorded decision applies to the finding and carries no release
+approval.
+
 Text after `--` is the review focus: what to look at, feedback on the last round, and decisions. `--focus-file <path>` adds a file's text to the focus, for standing instructions kept in a file, such as a repository's review checklist. A relative path resolves against the current directory, not `--dir`, and the file may live outside the reviewed repository. The runtime reads the file on the host when it prepares the review, and fails before recording anything if it cannot. The reviewer sees the file's text first, labeled with its path, then the `--` text. The session ledger records the file's path and SHA-256 rather than its text. Pass `--focus-file` again on each round that should include it.
 
 ## Audit
@@ -144,7 +150,7 @@ new repo --background --rubric-file audit/rubric.md --checklist-file audit/check
 again --background --rubric-file audit/rubric.md --checklist-file audit/checklist.txt -- Look again at the controllers
 ```
 
-`--rubric-file <path>` puts the file's text in place of the built-in rules for what counts as a finding and how severe it is. With those rules go the built-in exclusions: linter nits, intentional-looking choices, and the rule that a change scope reports only what the change introduced, so a rubric restates any of these it still wants. It must define the schema's severities, `critical`, `high`, `medium`, and `low`.
+`--rubric-file <path>` puts the file's text in place of the built-in rules for what counts as a finding and how severe it is. With those rules go the built-in exclusions: linter nits, design preferences without a concrete defect, and the rule that a change scope reports only what the change introduced, so a rubric restates any of these it still wants. It must define the schema's severities, `critical`, `high`, `medium`, and `low`.
 
 `--checklist-file <path>` lists the items the reviewer must answer, one per line as `<id> <description>`. The id is the first word; blank lines and lines starting with `#` are skipped; a duplicate id, a line without a description, or a file without items fails before anything is recorded. Items can be normalized line shapes to audit, or another reviewer's findings to verify. The result then carries exactly one verdict per item, each with a one-line note: `keep` (the code earns its place), `finding` (the reviewer reported findings about it), `confirm` or `refute` (the code supports or contradicts the claim the item states), or `not_applicable`. Each finding names the items it answers, and the runtime derives a verdict's finding ids from those links. Without a rubric, a checklist runs under the built-in rubric, for example to have one reviewer confirm or refute the other's findings.
 
@@ -177,7 +183,7 @@ The patch is the one Git shows for the scope: a commit is compared with its firs
 
 ## The host double-checks before relaying
 
-The skill tells the host agent to run `cite` on a finished job before relaying results. It prints every finding with the lines it cites, read from the reviewed revision for committed scopes and from the working tree for working scope, and marks anything it cannot resolve. The host classifies each finding as agree, disagree with evidence, nuance, false positive, or unverifiable, and relays that alongside the findings with their ids, so you can decide with `reject F-...` and friends. It is told to default to trusting a finding it cannot refute from the cited lines, since it may have written the code itself.
+The skill tells the host agent to run `cite` on a finished job before relaying results. It prints every finding with the lines it cites, read from the reviewed revision for committed scopes and from the working tree for working scope, and marks anything it cannot resolve. The host classifies each finding as agree, disagree with evidence, nuance, false positive, or unverifiable, and relays that alongside the findings with their ids, so you can decide with `reject F-...` and friends. The host may have written the code. It checks the cited source before disputing a finding and avoids relying on remembered intent. It also checks material residual risks and carries unresolved concerns into the handoff.
 
 ## Reviewer capabilities
 
@@ -194,6 +200,9 @@ Each session has a scratch directory at `<artifact directory>/<task>/scratch/`, 
 ## Cross Research
 
 The plugin carries a second skill, `cross-research`, for questions that no diff answers. It puts one question to several agents at once, each with its own search tools and its own persistent conversation, keeps their reports side by side, and tests every quote they cite against its source. Its second mode, brainstorm, collects ideas that differ in kind before anything is chosen.
+
+Researchers distinguish your decisions from assumptions in the brief. When handing off a result for
+implementation, keep material objections and what would settle them, even if only one researcher raised them.
 
 | Host | Researchers by default | Invoke |
 | --- | --- | --- |

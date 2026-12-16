@@ -750,7 +750,7 @@ function loadItems(root, thread, beforeRound) {
 }
 
 // What a seat is shown of the thread so far: its own earlier output when its
-// conversation cannot be resumed, the user's decisions, the ideas being
+// conversation cannot be resumed, recorded decisions, the ideas being
 // pursued, and, when the round shares, what the others returned.
 function seatContext(thread, round, seat, items) {
   const entries = Object.values(thread.ledger);
@@ -1407,7 +1407,7 @@ function questionText(parsed) {
   const file = parsed.options.questionFile ? readOptionFile("--question-file", parsed.options.questionFile) : null;
   if (file && !file.text.trim()) throw new Error(`--question-file ${file.path} is empty.`);
   if (!file) return { text: parsed.text, file: null };
-  return { text: `The user's file ${file.path} says:\n\n${file.text.trimEnd()}${parsed.text ? `\n\nThe user added:\n\n${parsed.text}` : ""}`, file };
+  return { text: `Question file ${file.path}:\n\n${file.text.trimEnd()}${parsed.text ? `\n\nAdditional text:\n\n${parsed.text}` : ""}`, file };
 }
 
 // The seats of a later round: the last round's, or the ones --with names,
@@ -1482,7 +1482,7 @@ async function prepareRound(parsed, repoRoot, root, env = process.env) {
         seat.capability = capabilityFor(options, backend, seat.capability);
         seat.model = options.models[seat.backend] ?? options.models.all ?? seat.model;
       }
-      if (!text && !selected.added.length) throw new Error("Say what this round should do after --, such as a follow-up question or the user's decisions.");
+      if (!text && !selected.added.length) throw new Error("Say what this round should do after --, such as a follow-up question or decisions on earlier results.");
     } else {
       if (!text) throw new Error(`Give the ${parsed.command === "brainstorm" ? "problem" : "question"} after --.`);
       if (options.mode && options.mode !== parsed.command) throw new Error(`--mode applies to again; ${parsed.command} always starts a ${parsed.command} thread.`);
